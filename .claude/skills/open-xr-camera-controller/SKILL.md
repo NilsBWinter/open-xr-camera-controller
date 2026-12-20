@@ -7,6 +7,23 @@ description: Project knowledge for the Open XR Camera Controller, a Rust app tha
 
 A Rust desktop app: **webcam → body pose estimation → gesture detection → virtual gamepad**.
 
+## Purpose & constraints (drive every design decision)
+
+- **Real-world purpose:** tracking health and sport activities, and **gamification of sports
+  rehabilitation exercises** (exercises become game input). The gamepad is the bridge to games.
+  Implications: tracking quality and robustness matter, not just "button pressed". Joint angles,
+  repetition counting and range of motion are likely future features. Thresholds must be
+  calibratable per person (rehab patients have a limited range of motion). Treat body data as sensitive:
+  process locally, no network calls at runtime.
+- **Target hardware: low-end** (small computer / mini-PC + webcam). Optimize for low CPU,
+  no GPU assumed. Prefer the light model variant, keep the capture resolution low, avoid per-frame
+  allocations and redundant copies, and keep the UI optional or cheap (the tracking must not depend on it).
+  The developer machine (Ryzen 7 5800XT, 16 threads) is much faster than the target: measure
+  with limited threads (e.g. ort intra-op threads = 1–2) or `taskset -c 0,1` before declaring something fast enough.
+- **Input devices:** webcam only for now. Later possibly a **depth camera (Orbbec)**. Keep
+  the camera layer behind an abstraction so a depth source can be added without touching the
+  pose/gesture code, and keep 2D keypoint logic open to an optional depth/z value.
+
 ## How we work
 
 - **Small steps.** The user guides the project: build one step at a time, explain the
@@ -24,10 +41,14 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - **Semantic versioning** (`version` in `Cargo.toml`). While pre-1.0: a new feature
   bumps MINOR (0.1.0 → 0.2.0), a bug fix bumps PATCH (0.2.0 → 0.2.1). 1.0.0 = the full
   camera → gamepad pipeline works and is usable for playing.
-- Bump the version on the feature branch as its last commit. After the user has tried
-  the step and approves, merge into `main` with `--no-ff` and tag `vX.Y.Z` on the merge commit.
+- Bump the version on the feature branch as its last commit.
+- **When a feature is finished: push the feature branch to `origin` and open a pull request
+  to `main`** (`gh pr create --base main`). **Never push to `main` directly**, and don't merge
+  PRs yourself unless the user asks. The user reviews/tests and merges on GitHub.
+- After a PR is merged: `git switch main && git pull`, tag the merge commit `vX.Y.Z`
+  (annotated), and push the tag only (`git push origin vX.Y.Z`). Delete the local feature branch.
 - `Cargo.lock` is committed (this is a binary crate).
-- Remote: `origin` on GitHub. Only push, open PRs, or push tags when the user asks.
+- Remote: `origin` = GitHub `NilsBWinter/open-xr-camera-controller`, `gh` CLI is authenticated.
 
 ## Roadmap
 
@@ -129,4 +150,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - 2026-12-20: Pose model: **MoveNet Lightning** chosen by user (17 COCO keypoints, single person,
   fastest). BlazePose/YOLO-pose rejected for now. Stereo depth from the 3D camera = optional later step.
 - 2026-12-20: Requirement: track hands too, **only open/closed state** (no finger-level control).
+- 2026-12-20: Context from user: purpose = health/sport tracking + rehab gamification; target =
+  low-end mini-PC + webcam; possible Orbbec depth camera later.
+- 2026-12-20: Git: finished features are pushed to their feature branch + PR to `main`; never push to `main`.
 - 2026-12-20: Tentative plan for later: MoveNet (17 COCO keypoints) via `ort`, gamepad via `evdev` uinput.
