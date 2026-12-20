@@ -3,6 +3,7 @@
 //! on every frame, so outputs keep working without the UI.
 
 use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -11,7 +12,7 @@ use std::{
     time::Instant,
 };
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use crate::{
     angles::Side,
@@ -24,7 +25,7 @@ use crate::{
     smoothing::{PoseSmoother, SmoothingConfig},
 };
 use nokhwa::{
-    Camera,
+    Camera, NokhwaError,
     pixel_format::RgbFormat,
     query,
     utils::{
@@ -86,6 +87,10 @@ pub struct Shared {
     pub inference_ms: f32,
     /// Time the hand model took on the last frame (both hands).
     pub hand_ms: f32,
+    /// Why capturing stopped, if it did (shown in red; outputs are released).
+    pub capture_error: Option<String>,
+    /// Corrupt camera frames skipped so far (see [`decode_guarded`]).
+    pub skipped_frames: u32,
     /// Why pose estimation is unavailable, if it is.
     pub pose_error: Option<String>,
     /// Smoothing parameters; the UI may change them at any time.
@@ -119,12 +124,31 @@ impl CameraWorker {
         let thread = {
             let shared = shared.clone();
             let stop = stop.clone();
-            std::thread::spawn(move || {
-                if let Err(e) = capture_loop(index, bindings, &shared, &stop, &on_frame) {
-                    shared.lock().unwrap().status = format!("Camera error: {e}");
+            std::thread::Builder::new()
+                .name("capture".into())
+                .spawn(move || {
+                    // Safety net: whatever ends this thread must be visible.
+                    // A silent exit froze the video and removed the gamepad
+                    // without any message (v0.7.0, see `decode_guarded`).
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        capture_loop(index, bindings, &shared, &stop, &on_frame)
+                    }));
+                    let error = match result {
+                        Ok(Ok(())) => return, // stopped by the UI
+                        Ok(Err(e)) => format!("Camera error: {e:#}"),
+                        Err(payload) => format!(
+                            "Capture stopped by an internal error: {}",
+                            panic_message(payload.as_ref())
+                        ),
+                    };
+                    eprintln!("{error}");
+                    // A panic while holding the lock poisons it; the UI must
+                    // still be able to show the error.
+                    shared.clear_poison();
+                    shared.lock().unwrap().capture_error = Some(error);
                     on_frame();
-                }
-            })
+                })
+                .expect("spawning the capture thread")
         };
 
         Self {
@@ -141,6 +165,35 @@ impl Drop for CameraWorker {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+/// After this many undecodable frames in a row (~1 s) the camera counts as broken.
+const MAX_BAD_FRAMES_IN_A_ROW: u32 = 30;
+
+/// Runs a frame decode, turning a decoder unwind into an error.
+///
+/// nokhwa decodes MJPEG with `mozjpeg`, which reports libjpeg errors (a
+/// corrupt frame, which USB webcams send now and then) by unwinding the
+/// stack with `resume_unwind`: like a panic, but *without* printing a
+/// message. Neither crate catches it, so one bad frame silently ended the
+/// capture thread: frozen video, virtual gamepad gone, no error anywhere
+/// (user report 2026-12-20, found with a gdb backtrace of the frozen app).
+fn decode_guarded<T>(decode: impl FnOnce() -> Result<T, NokhwaError>) -> Result<T> {
+    match catch_unwind(AssertUnwindSafe(decode)) {
+        Ok(result) => Ok(result?),
+        Err(payload) => bail!("corrupt frame ({})", panic_message(payload.as_ref())),
+    }
+}
+
+/// The text of a panic or unwind payload.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s.to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown error".into()
     }
 }
 
@@ -197,8 +250,23 @@ fn capture_loop(
 
     let mut count = 0u32;
     let mut window = Instant::now();
+    let mut bad_in_a_row = 0u32;
     while !stop.load(Ordering::Relaxed) {
-        let image = camera.frame()?.decode_image::<RgbFormat>()?;
+        let buffer = camera.frame()?;
+        let image = match decode_guarded(|| buffer.decode_image::<RgbFormat>()) {
+            Ok(image) => {
+                bad_in_a_row = 0;
+                image
+            }
+            Err(e) => {
+                bad_in_a_row += 1;
+                if bad_in_a_row >= MAX_BAD_FRAMES_IN_A_ROW {
+                    bail!("{bad_in_a_row} unreadable frames in a row, last: {e:#}");
+                }
+                shared.lock().unwrap().skipped_frames += 1;
+                continue; // controls keep their state for one more frame
+            }
+        };
         let now = Instant::now();
         let dt = last_frame.map_or(0.0, |t| (now - t).as_secs_f32());
         last_frame = Some(now);
@@ -385,5 +453,33 @@ impl SignalLog {
                 .map(|&j| fmt(pose.map(|p| p.joint(j).score))),
         );
         let _ = writeln!(self.out, "{}", row.join(","));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nokhwa::Buffer;
+
+    /// An all-zero frame, a typical USB glitch. Probed 2026-12-20: libjpeg
+    /// fatal errors ("Not a JPEG file", "Bogus marker length", "Bogus Huffman
+    /// table definition") unwind; truncated or zeroed scan data only warns.
+    fn corrupt_mjpeg() -> Buffer {
+        Buffer::new(Resolution::new(640, 480), &[0; 5000], FrameFormat::MJPEG)
+    }
+
+    #[test]
+    fn nokhwa_unwinds_on_a_corrupt_mjpeg_frame() {
+        // Documents the root cause of the v0.7.0 freeze: no `Err`, an unwind.
+        let buffer = corrupt_mjpeg();
+        let result = catch_unwind(AssertUnwindSafe(|| buffer.decode_image::<RgbFormat>()));
+        assert!(result.is_err(), "nokhwa returned instead of unwinding");
+    }
+
+    #[test]
+    fn guarded_decode_turns_the_unwind_into_an_error() {
+        let buffer = corrupt_mjpeg();
+        let err = decode_guarded(|| buffer.decode_image::<RgbFormat>()).unwrap_err();
+        assert!(err.to_string().contains("corrupt frame"), "{err}");
     }
 }
