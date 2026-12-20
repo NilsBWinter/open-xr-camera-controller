@@ -194,8 +194,11 @@ impl eframe::App for App {
             }
         });
 
+        // Fixed width: a content-sized panel changes width with every value
+        // update, which makes the video next to it rescale constantly.
         egui::Panel::right("measurements")
             .resizable(false)
+            .exact_size(380.0)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     self.controls_panel(ui);

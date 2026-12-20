@@ -5,13 +5,17 @@
 //! control. Bindings are plain data so they can later be loaded from a
 //! config file and calibrated per person.
 //!
-//! Safety rule: when a signal is unavailable (joints not visible), its
-//! buttons are released and its axes return to neutral, so a game never sees
-//! a stuck input.
+//! Safety rule: when a signal is unavailable (joints not visible) for longer
+//! than [`DROPOUT_GRACE`], its buttons are released and its axes return to
+//! neutral, so a game never sees a stuck input. Shorter dropouts (a single
+//! low-confidence frame) hold the last output to avoid flicker.
 
 use crate::angles::{AngleKind, Side};
 use crate::pose::Pose;
 use crate::signals::Signal;
+
+/// How long a control keeps its last output while its signal is missing.
+pub const DROPOUT_GRACE: f32 = 0.25;
 
 /// Controls of a virtual Xbox-style gamepad.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,13 +118,13 @@ pub fn default_bindings() -> Vec<Binding> {
             target: Target::B,
         },
         Binding {
-            signal: Signal::HandOut(Side::Right),
-            kind: Button { on: 0.8, off: 0.6 },
+            signal: Signal::ArmOut(Side::Right),
+            kind: Button { on: 0.9, off: 0.75 },
             target: Target::RightBumper,
         },
         Binding {
-            signal: Signal::HandOut(Side::Left),
-            kind: Button { on: 0.8, off: 0.6 },
+            signal: Signal::ArmOut(Side::Left),
+            kind: Button { on: 0.9, off: 0.75 },
             target: Target::LeftBumper,
         },
         Binding {
@@ -165,19 +169,35 @@ pub fn default_bindings() -> Vec<Binding> {
 pub struct Mapper {
     pub bindings: Vec<Binding>,
     states: Vec<ControlState>,
+    /// Seconds each binding's signal has been missing.
+    missing_for: Vec<f32>,
 }
 
 impl Mapper {
     pub fn new(bindings: Vec<Binding>) -> Self {
         let states = vec![ControlState::default(); bindings.len()];
-        Self { bindings, states }
+        let missing_for = vec![0.0; bindings.len()];
+        Self {
+            bindings,
+            states,
+            missing_for,
+        }
     }
 
-    /// Updates all controls from `pose` (`None` = nobody detected).
-    pub fn update(&mut self, pose: Option<&Pose>) -> &[ControlState] {
-        for (binding, state) in self.bindings.iter().zip(&mut self.states) {
+    /// Updates all controls from `pose` (`None` = nobody detected). `dt` is
+    /// the time since the previous update in seconds.
+    pub fn update(&mut self, pose: Option<&Pose>, dt: f32) -> &[ControlState] {
+        let iter = self.bindings.iter().zip(&mut self.states).zip(&mut self.missing_for);
+        for ((binding, state), missing_for) in iter {
             let signal = pose.and_then(|p| binding.signal.value(p));
+            if signal.is_some() {
+                *missing_for = 0.0;
+            } else {
+                *missing_for += dt;
+            }
             let output = match signal {
+                // Brief dropout: hold the last output.
+                None if *missing_for <= DROPOUT_GRACE => state.output,
                 None => 0.0, // release / neutral
                 Some(v) => match binding.kind {
                     ControlKind::Button { on, off } => {
@@ -240,10 +260,12 @@ mod tests {
         p
     }
 
+    const DT: f32 = 1.0 / 30.0;
+
     fn run(m: &mut Mapper, heights: &[f32]) -> Vec<f32> {
         heights
             .iter()
-            .map(|&h| m.update(Some(&with_hand_height(h)))[0].output)
+            .map(|&h| m.update(Some(&with_hand_height(h)), DT)[0].output)
             .collect()
     }
 
@@ -268,14 +290,21 @@ mod tests {
     }
 
     #[test]
-    fn lost_tracking_releases_button() {
+    fn brief_dropout_holds_then_lost_tracking_releases() {
         let mut m = button(0.4, 0.25);
         run(&mut m, &[0.5]);
-        assert_eq!(m.update(None)[0].output, 0.0);
+        // A few frames without the wrist (< grace): still pressed.
         let mut p = with_hand_height(0.5);
         p.keypoints[Joint::RightWrist as usize].score = 0.0;
+        for _ in 0..5 {
+            assert_eq!(m.update(Some(&p), DT)[0].output, 1.0);
+        }
+        // Signal back: grace timer resets.
         run(&mut m, &[0.5]);
-        assert_eq!(m.update(Some(&p))[0].output, 0.0);
+        // Nobody detected for longer than the grace period: released.
+        let frames = (DROPOUT_GRACE / DT) as usize + 2;
+        let last = (0..frames).map(|_| m.update(None, DT)[0].output).last();
+        assert_eq!(last, Some(0.0));
     }
 
     #[test]

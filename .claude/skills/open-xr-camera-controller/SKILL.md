@@ -104,19 +104,20 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   Shoulder = hip–shoulder–elbow (arm raise vs torso), hip = shoulder–hip–knee.
 - `pose::MIN_SCORE` (0.3) is the single visibility threshold used everywhere.
 - `src/signals.rs`: `Signal` = generic continuous body measurements: `Angle(kind, side)`,
-  `KneesAngle` (avg), `HandHeight(side)` (+ = wrist above shoulder), `HandOut(side)` (+ = away from
-  body), `Lean` (+ = toward the person's right). Positions in **body units** = torso length
+  `KneesAngle` (avg), `HandHeight(side)` (+ = wrist above shoulder), `ArmOut(side)` (upper-arm direction vs torso:
+  1 = horizontal outward, 0 = down or straight up, < 0 = across the body), `Lean` (+ = toward the person's right). Positions in **body units** = torso length
   (shoulder center → hip center); if hips aren't visible, shoulder width × 1.4. Directional signs follow
   the person's own right/up.
 - `src/mapping.rs`: `Binding { signal, kind, target }`. `ControlKind::Button { on, off }` with hysteresis
   (`on > off` → triggers on high values, `on < off` → on low values). `ControlKind::Axis { from, to,
   bipolar, deadzone }` (`to < from` inverts, output rescaled after the dead zone). `Target` = Xbox-style
   controls (A/B/X/Y, bumpers, Start/Select, D-pad, sticks −1..1, triggers 0..1). **Safety rule:** signal
-  unavailable → button released, axis neutral. `Mapper` runs on the capture thread (outputs must work
+  missing for longer than `DROPOUT_GRACE` (0.25 s) → button released, axis neutral; shorter dropouts hold
+  the last output (prevents flicker from single low-confidence frames). `Mapper` runs on the capture thread (outputs must work
   without the UI). The App owns `bindings` and passes a clone to `CameraWorker::start`. `Frame.controls` has
   one `ControlState { signal, output }` per binding.
 - Default mapping (`default_bindings()`, first guesses): right/left hand raised (HandHeight on 0.4 / off 0.25)
-  → A/B; right/left arm out sideways (HandOut on 0.8 / off 0.6) → RB/LB; squat (KneesAngle on 130° / off 150°)
+  → A/B; right/left arm out sideways (ArmOut on 0.9 / off 0.75) → RB/LB; squat (KneesAngle on 130° / off 150°)
   → X; lean (−0.25..0.25, dead zone 0.2) → left stick X; elbow bend (160°→60°) → LT/RT.
 - UI draws the skeleton with egui's painter over the image rect (joints with score < 0.3 hidden),
   "Show skeleton" toggle, status bar shows inference ms.
@@ -198,6 +199,14 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   True 3D angles need a depth camera (Orbbec). Never present these as clinical-grade measurements.
 - **Left/right** = the person's own side (MoveNet convention). Facing an unmirrored camera, the person's
   left appears on the image's right.
+- **Prefer direction-based signals over length-based ones.** Live test 2026-12-20: "hand out" measured as
+  horizontal wrist distance read 0.91–0.96 for the right arm but only 0.62–0.84 for the left. The user stood
+  off-center, so the camera saw the body at an angle and the left arm looked shorter. A direction (angle relative
+  to the torso) doesn't change when the body turns about the vertical axis. Lengths do.
+- **Wrist confidence is often only 0.25–0.6** at full-body distance (640x480, Lightning), so it hovers around
+  `MIN_SCORE`. Elbows are more stable, so prefer elbows for arm direction. The mapper's dropout grace handles the rest.
+- Debugging technique that worked: a temporary env-var-gated `eprintln!` in the capture loop logging joint
+  coordinates/scores + signal values, a scripted movement sequence by the user, then parsing the log.
 - Gesture thresholds (step 3.3+) must use hysteresis (separate on/off thresholds) and operate on the
   smoothed pose.
 

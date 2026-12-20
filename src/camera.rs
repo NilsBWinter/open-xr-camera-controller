@@ -198,7 +198,7 @@ fn capture_loop(
             width,
             height,
             rgb: image.into_raw(),
-            controls: mapper.update(pose.as_ref()).to_vec(),
+            controls: mapper.update(pose.as_ref(), dt).to_vec(),
             pose,
             raw_pose,
         });
