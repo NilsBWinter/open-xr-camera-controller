@@ -4,3 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+anyhow = "1.0.105"
+eframe = "0.38.1"
+nokhwa = { version = "0.10.11", features = ["input-native"] }
+
+# Optimize dependencies even in debug builds: MJPEG decoding (and later the
+# pose model) is far too slow unoptimized, while our own code stays fast to compile.
+[profile.dev.package."*"]
+opt-level = 3
