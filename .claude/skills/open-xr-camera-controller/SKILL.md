@@ -70,11 +70,12 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 | 1 | UI window that shows the live webcam picture, with a camera picker | done: v0.1.0 (2026-12-20) |
 | 2 | Pose estimation: MoveNet Lightning (ONNX via `ort`) + skeleton overlay in the UI | done: v0.2.0 (PR #1) |
 | 2a | Performance pass for low-end hardware: ORT threads/spinning, bench tool | done: v0.2.1 (PR #2) |
-| 2b | Hand state: open vs. closed per hand (no fine finger tracking needed). Idea: crop around MoveNet wrists → small hand-landmark model (e.g. MediaPipe 21-point) → classify from finger geometry | in progress (`feature/hand-state`): landmarks, tracking, `HandOpen` → analog LT/RT done |
+| 2b | Hand state: open vs. closed per hand (no fine finger tracking needed). Idea: crop around MoveNet wrists → small hand-landmark model (e.g. MediaPipe 21-point) → classify from finger geometry | done: v0.7.0 (`feature/hand-state`): MediaPipe hand landmarks + tracking, `HandOpen` → analog LT/RT; user-tested 2026-12-20. Open: 2c |
 | 3.1+3.2 | One Euro keypoint smoothing (tunable in UI) + 2D joint angles (shoulder, elbow, hip, knee × L/R) in side panel and on image (v0.3.0, PR #3) | user-tested 2026-12-20: angles look right; default smoothing OK |
 | 3.3 | Generic input-mapping layer: body signals → controls (buttons with hysteresis, axes with range + dead zone), bindings as data, live Controls panel, sideways position + Set center (v0.4.0, PR #4) | user-tested 2026-12-20: arm gestures, position, panel OK |
 | 4 | Output: virtual gamepad via Linux uinput (`evdev` crate), Xbox-style buttons + sticks (v0.5.0, PR #5) | done; browser test (controllertest.io) by user 2026-12-20: recognized, X fired |
-| 4a | Whole-body moves: jump (A), squat (X), step pulses on the left stick, jump lock + step lock (v0.6.0, `feature/jump`) | user-tested with signal logs 2026-12-20; game test pending |
+| 2c | **Hands with arms hanging down** (known limitation of 2b, user: mark for later): the hand beside the hip is often not found (presence ≈ 0–0.1 on one side, cluttered background). Ideas: record the model's crops in that pose and test against them; bigger/shifted crop for hanging arms; placement guide (8) checking background/lighting; depth camera | planned (later) |
+| 4a | Whole-body moves: jump (A), squat (X), step pulses on the left stick, jump lock + step lock (v0.6.0, PR #6) | done; user-tested with signal logs 2026-12-20; game test pending |
 | 5 | Output: VR controllers (Valve Index style) via a SteamVR/OpenVR driver fed by the app over local IPC. Needs 3D hand position + orientation, hand open/closed (2b) for grip/trigger | planned |
 | 6 | Tracking-data API for other apps (e.g. OSC/UDP or WebSocket) | idea |
 | 7 | Mapping profiles (TOML) per game + mapping editor in the UI | planned |
@@ -277,7 +278,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   Second test with landmark tracking (same day): raised hands are now found, both triggers follow fists reliably with
   arms out. **Remaining weak spot: arms hanging down** (user confirmed). In the log the hanging left hand had presence
   ≈ 0–0.1 for 10 s while the right one had 0.7–0.99, so it is the view (hand edge-on beside the hip, cluttered background),
-  not the crop geometry. Accepted as a limitation: the trigger then simply stays released.
+  not the crop geometry. Accepted as a limitation for now (roadmap 2c): the trigger then simply stays released.
 - **Gestures must not overlap.** Live test: a "raise hand" with the elbow out has a horizontal upper arm, so an
   elbow-based "arm out" and a wrist-height "hand up" fired together. Define gestures on the same geometric quantity
   (arm direction) with thresholds that can't both be met, and use the whole arm (shoulder → wrist).
