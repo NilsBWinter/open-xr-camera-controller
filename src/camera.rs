@@ -247,6 +247,7 @@ fn capture_loop(
     let mut gamepad: Option<VirtualGamepad> = None;
     let mut gamepad_enabled = false;
     let mut signal_log = SignalLog::from_env();
+    let mut frame_dump = crate::debug_dump::DumpDir::from_env("OXR_FRAME_DIR");
 
     let mut count = 0u32;
     let mut window = Instant::now();
@@ -272,6 +273,9 @@ fn capture_loop(
         last_frame = Some(now);
         let (width, height) = image.dimensions();
         count += 1;
+        if let Some(d) = frame_dump.as_mut().and_then(|d| d.due().then_some(d)) {
+            d.save("frame", width as usize, height as usize, image.as_raw());
+        }
 
         let started = Instant::now();
         let pose = estimator

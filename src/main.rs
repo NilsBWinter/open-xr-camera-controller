@@ -1,5 +1,6 @@
 mod angles;
 mod camera;
+mod debug_dump;
 mod gamepad;
 mod hand;
 mod mapping;

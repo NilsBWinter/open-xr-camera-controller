@@ -18,6 +18,7 @@ use anyhow::{Context, Result, ensure};
 use ort::{environment::Environment, session::Session, value::TensorRef};
 
 use crate::angles::Side;
+use crate::debug_dump::DumpDir;
 use crate::pose::{Joint, MIN_SCORE, Pose, PoseConfig};
 
 pub const MODEL_PATH: &str = "models/hand-landmark.onnx";
@@ -63,14 +64,16 @@ pub const HAND_BONES: [(usize, usize); 21] = [
     (0, 17),
 ];
 
-/// Crop size in forearm lengths. A hand is ~0.75 forearm long; the margin keeps
-/// spread fingers inside and absorbs wrist jitter.
-const CROP_PER_FOREARM: f32 = 1.3;
+/// Crop size in forearm lengths. Tight on purpose: in a crop 1.3 forearms
+/// wide a fist was too small for the model (hanging fists: 0% found from the
+/// pose crop on recorded frames, 34–90% at 0.9). Spread fingers may stick
+/// out; the refinement and the landmark tracking take over from there.
+const CROP_PER_FOREARM: f32 = 0.9;
 /// Lower bound for the crop in torso lengths: a forearm pointing at the camera
 /// looks very short in 2D.
-const MIN_CROP_PER_TORSO: f32 = 0.45;
+const MIN_CROP_PER_TORSO: f32 = 0.32;
 /// How far past the wrist the crop center sits, in crop sizes.
-const CENTER_PAST_WRIST: f32 = 0.3;
+const CENTER_PAST_WRIST: f32 = 0.2;
 
 /// Landmark-based crop size in palm sizes. An open hand reaches ~2 palm
 /// lengths from the wrist; the margin absorbs movement between frames.
@@ -268,6 +271,8 @@ pub struct HandTracker {
     estimator: HandEstimator,
     /// Next crop per side (index: `Side as usize`), from the last found hand.
     tracked: [Option<HandRoi>; 2],
+    /// Debug: saves the model inputs (env `OXR_HAND_CROP_DIR`).
+    dump: Option<DumpDir>,
 }
 
 impl HandTracker {
@@ -275,12 +280,14 @@ impl HandTracker {
         Self {
             estimator,
             tracked: [None, None],
+            dump: DumpDir::from_env("OXR_HAND_CROP_DIR"),
         }
     }
 
     /// Runs the hand model for both sides. Returns the last attempt per side
     /// (check [`Hand::found`]); sides without any crop are left out. At most
-    /// two model runs per side: tracked crop, then pose crop if that failed.
+    /// three model runs per side: tracked crop, then pose crop if that failed,
+    /// then a refined crop from the pose crop's landmarks.
     pub fn update(
         &mut self,
         width: u32,
@@ -289,6 +296,7 @@ impl HandTracker {
         pose: &Pose,
     ) -> Result<Vec<Hand>> {
         let mut hands = Vec::with_capacity(2);
+        let mut dump = self.dump.as_mut().and_then(|d| d.due().then_some(d));
         for side in [Side::Left, Side::Right] {
             let i = side as usize;
             let pose_roi = HandRoi::from_pose(pose, side);
@@ -297,12 +305,30 @@ impl HandTracker {
                 .filter(|t| pose_roi.is_none_or(|p| t.agrees_with(&p)));
             let mut hand = None;
             if let Some(roi) = tracked {
-                hand = Some(self.estimator.estimate(width, height, rgb, side, roi)?);
+                let h = self.estimator.estimate(width, height, rgb, side, roi)?;
+                self.estimator
+                    .dump_input(dump.as_deref_mut(), &h, "tracked");
+                hand = Some(h);
             }
             if !hand.as_ref().is_some_and(Hand::found)
                 && let Some(roi) = pose_roi
             {
-                hand = Some(self.estimator.estimate(width, height, rgb, side, roi)?);
+                let h = self.estimator.estimate(width, height, rgb, side, roi)?;
+                self.estimator.dump_input(dump.as_deref_mut(), &h, "pose");
+                // Not found: the landmarks are usually still roughly on the
+                // hand, so a crop built from them is tighter and centered.
+                // One more try with it (recorded hanging fists: 34% → 88%).
+                let refine = (!h.found())
+                    .then(|| HandRoi::from_landmarks(&h.landmarks))
+                    .flatten()
+                    .filter(|r| r.agrees_with(&roi));
+                hand = Some(h);
+                if let Some(r) = refine {
+                    let h = self.estimator.estimate(width, height, rgb, side, r)?;
+                    self.estimator
+                        .dump_input(dump.as_deref_mut(), &h, "refined");
+                    hand = Some(h);
+                }
             }
             if let Some(h) = hand {
                 if h.found() {
@@ -348,6 +374,23 @@ impl HandEstimator {
             input_name,
             input: vec![0.0; INPUT_SIZE * INPUT_SIZE * 3],
         })
+    }
+
+    /// Debug: saves the last model input as an image, named by side, crop
+    /// source and presence.
+    fn dump_input(&self, dump: Option<&mut DumpDir>, hand: &Hand, source: &str) {
+        let Some(dump) = dump else { return };
+        let rgb: Vec<u8> = self
+            .input
+            .iter()
+            .map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8)
+            .collect();
+        let side = match hand.side {
+            Side::Left => "left",
+            Side::Right => "right",
+        };
+        let name = format!("{side}-{source}-p{:.2}", hand.presence);
+        dump.save(&name, INPUT_SIZE, INPUT_SIZE, &rgb);
     }
 
     /// Runs the model on one hand crop. Check [`Hand::found`] before using the landmarks.
@@ -505,6 +548,86 @@ mod model_tests {
         }
         for o in s.outputs() {
             println!("out {} {:?}", o.name(), o.dtype());
+        }
+    }
+
+    /// Development tool: compares pose-crop variants on recorded frames
+    /// (`OXR_FRAME_DIR` dumps). Every frame is evaluated on its own, as if
+    /// tracking had just lost the hand. Prints one CSV line per frame and side.
+    /// `OXR_EVAL_FRAMES=<dir> cargo test --release eval_crops -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn eval_crops_on_recorded_frames() {
+        use crate::pose::{MODEL_PATH as POSE_MODEL, PoseEstimator};
+        let Some(dir) = std::env::var_os("OXR_EVAL_FRAMES") else {
+            return;
+        };
+        let mut pose_est = PoseEstimator::load(POSE_MODEL, PoseConfig::default()).unwrap();
+        let mut hand_est =
+            HandEstimator::load(pose_est.env(), MODEL_PATH, PoseConfig::default()).unwrap();
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        files.sort();
+        // (size factor, center past wrist in new crop sizes)
+        let variants = [
+            (1.0, 0.3),
+            (0.7, 0.2),
+            (0.6, 0.1),
+            (0.5, 0.1),
+            (0.5, 0.0),
+            (0.4, 0.0),
+        ];
+        print!("ms,side,wrist_score");
+        for (s, c) in variants {
+            print!(",s{s}c{c},s{s}c{c}+refine");
+        }
+        println!();
+        for path in files {
+            let data = std::fs::read(&path).unwrap();
+            // P6 header: "P6\n<w> <h>\n255\n"
+            let mut parts = data.splitn(4, |&b| b == b'\n');
+            parts.next();
+            let dims = std::str::from_utf8(parts.next().unwrap()).unwrap();
+            let (w, h) = dims.split_once(' ').unwrap();
+            let (w, h): (u32, u32) = (w.parse().unwrap(), h.parse().unwrap());
+            parts.next();
+            let rgb = parts.next().unwrap();
+            let ms = path.file_name().unwrap().to_string_lossy()[..7].to_string();
+            let pose = pose_est.estimate(w, h, rgb).unwrap();
+            for side in [Side::Left, Side::Right] {
+                let wrist = match side {
+                    Side::Left => Joint::LeftWrist,
+                    Side::Right => Joint::RightWrist,
+                };
+                print!("{ms},{side:?},{:.2}", pose.joint(wrist).score);
+                let Some(base) = HandRoi::from_pose(&pose, side) else {
+                    println!();
+                    continue;
+                };
+                let wrist_pt = (
+                    base.center.0 - base.up.0 * base.size * CENTER_PAST_WRIST,
+                    base.center.1 - base.up.1 * base.size * CENTER_PAST_WRIST,
+                );
+                for (sf, c) in variants {
+                    let size = base.size * sf;
+                    let roi = HandRoi {
+                        center: (
+                            wrist_pt.0 + base.up.0 * size * c,
+                            wrist_pt.1 + base.up.1 * size * c,
+                        ),
+                        size,
+                        up: base.up,
+                    };
+                    let first = hand_est.estimate(w, h, rgb, side, roi).unwrap();
+                    let refined = HandRoi::from_landmarks(&first.landmarks)
+                        .map(|r| hand_est.estimate(w, h, rgb, side, r).unwrap().presence)
+                        .unwrap_or(0.0);
+                    print!(",{:.2},{:.2}", first.presence, first.presence.max(refined));
+                }
+                println!();
+            }
         }
     }
 }
