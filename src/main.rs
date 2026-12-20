@@ -1,6 +1,7 @@
 mod angles;
 mod camera;
 mod gamepad;
+mod hand;
 mod mapping;
 mod motion;
 mod pose;
@@ -10,6 +11,7 @@ mod smoothing;
 use angles::{AngleKind, Side};
 use camera::{CameraDevice, CameraWorker, list_cameras};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke};
+use hand::{HAND_BONES, Hand};
 use mapping::{Binding, ControlKind, ControlState, default_bindings};
 use pose::{BONES, MIN_SCORE, Pose};
 use signals::{Calibration, Signal};
@@ -42,6 +44,7 @@ struct App {
     /// Smoothed and raw pose of the frame currently shown.
     pose: Option<Pose>,
     raw_pose: Option<Pose>,
+    hands: Vec<Hand>,
     show_skeleton: bool,
     show_angles: bool,
     /// Draw the unfiltered model output instead of the smoothed pose.
@@ -124,6 +127,7 @@ impl App {
             frame_size: egui::Vec2::ZERO,
             pose: None,
             raw_pose: None,
+            hands: Vec::new(),
             show_skeleton: true,
             show_angles: true,
             show_raw: false,
@@ -196,6 +200,7 @@ impl App {
         self.frame_size = egui::vec2(frame.width as f32, frame.height as f32);
         self.pose = frame.pose;
         self.raw_pose = frame.raw_pose;
+        self.hands = frame.hands;
         self.controls = frame.controls;
         if self.readout_at.elapsed() >= READOUT_INTERVAL {
             self.readout_at = std::time::Instant::now();
@@ -269,8 +274,8 @@ impl eframe::App for App {
                 let s = w.shared.lock().unwrap();
                 ui.horizontal(|ui| {
                     ui.label(format!(
-                        "{}   |   {:.1} fps   |   pose {:.1} ms",
-                        s.status, s.fps, s.inference_ms
+                        "{}   |   {:.1} fps   |   pose {:.1} ms   |   hands {:.1} ms",
+                        s.status, s.fps, s.inference_ms, s.hand_ms
                     ));
                     if let Some(e) = &s.pose_error {
                         ui.colored_label(Color32::RED, e);
@@ -327,6 +332,9 @@ impl eframe::App for App {
                 if let Some(pose) = pose {
                     if self.show_skeleton {
                         draw_skeleton(&ui.painter().with_clip_rect(rect), pose, rect, scale);
+                        for hand in &self.hands {
+                            draw_hand(&ui.painter().with_clip_rect(rect), hand, rect, scale);
+                        }
                     }
                     if self.show_angles {
                         draw_angle_labels(
@@ -569,6 +577,47 @@ fn draw_angle_labels(
             }
             painter.text(pos + offset, align, text, font, Color32::YELLOW);
         }
+    }
+}
+
+/// Draws the hand crop (green when a hand was found, gray otherwise), the
+/// presence score and, if found, the 21 landmarks.
+fn draw_hand(painter: &egui::Painter, hand: &Hand, rect: Rect, scale: f32) {
+    let to_screen = |(x, y): (f32, f32)| Pos2::new(rect.min.x + x * scale, rect.min.y + y * scale);
+    let box_color = if hand.found() {
+        Color32::from_rgb(60, 220, 90)
+    } else {
+        Color32::from_gray(140)
+    };
+    let corners = hand.roi.corners().map(to_screen);
+    for i in 0..4 {
+        painter.line_segment(
+            [corners[i], corners[(i + 1) % 4]],
+            Stroke::new(1.0, box_color),
+        );
+    }
+    // Label above the crop's top-left corner: presence and crop size in camera pixels.
+    let top = corners.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+    let left = corners.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+    painter.text(
+        Pos2::new(left, top - 2.0),
+        egui::Align2::LEFT_BOTTOM,
+        format!("{:.2}  {:.0}px", hand.presence, hand.roi.size),
+        egui::FontId::monospace(11.0),
+        box_color,
+    );
+    if !hand.found() {
+        return;
+    }
+    let color = Color32::from_rgb(255, 170, 0);
+    for (a, b) in HAND_BONES {
+        painter.line_segment(
+            [to_screen(hand.landmarks[a]), to_screen(hand.landmarks[b])],
+            Stroke::new(1.5, color),
+        );
+    }
+    for &p in &hand.landmarks {
+        painter.circle_filled(to_screen(p), 2.0, color);
     }
 }
 

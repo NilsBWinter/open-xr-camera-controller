@@ -70,7 +70,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 | 1 | UI window that shows the live webcam picture, with a camera picker | done: v0.1.0 (2026-12-20) |
 | 2 | Pose estimation: MoveNet Lightning (ONNX via `ort`) + skeleton overlay in the UI | done: v0.2.0 (PR #1) |
 | 2a | Performance pass for low-end hardware: ORT threads/spinning, bench tool | done: v0.2.1 (PR #2) |
-| 2b | Hand state: open vs. closed per hand (no fine finger tracking needed). Idea: crop around MoveNet wrists → small hand-landmark model (e.g. MediaPipe 21-point) → classify from finger geometry | planned (user requirement) |
+| 2b | Hand state: open vs. closed per hand (no fine finger tracking needed). Idea: crop around MoveNet wrists → small hand-landmark model (e.g. MediaPipe 21-point) → classify from finger geometry | in progress (`feature/hand-state`): landmarks done, open/closed next |
 | 3.1+3.2 | One Euro keypoint smoothing (tunable in UI) + 2D joint angles (shoulder, elbow, hip, knee × L/R) in side panel and on image (v0.3.0, PR #3) | user-tested 2026-12-20: angles look right; default smoothing OK |
 | 3.3 | Generic input-mapping layer: body signals → controls (buttons with hysteresis, axes with range + dead zone), bindings as data, live Controls panel, sideways position + Set center (v0.4.0, PR #4) | user-tested 2026-12-20: arm gestures, position, panel OK |
 | 4 | Output: virtual gamepad via Linux uinput (`evdev` crate), Xbox-style buttons + sticks (v0.5.0, PR #5) | done; browser test (controllertest.io) by user 2026-12-20: recognized, X fired |
@@ -180,6 +180,13 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   (`onnx/model.onnx`, fp32, 9.4 MB, Apache-2.0). Fetched by `scripts/download-models.sh` into
   `models/` (git-ignored, never commit model files). I/O: `input` int32 `[1,192,192,3]` RGB 0..255 →
   `output_0` f32 `[1,1,17,3]` = (y, x, score) normalized. CPU inference ≈ 8 ms/frame in a debug build.
+- **Hands: MediaPipe hand landmark ONNX** from OpenCV Zoo (`opencv/handpose_estimation_mediapipe`,
+  `handpose_estimation_mediapipe_2023feb.onnx`, fp32, 4 MB, Apache-2.0) → `models/hand-landmark.onnx` (download script).
+  I/O: `input_1` f32 `[1,224,224,3]` RGB 0..1 → outputs by index: 0 = 21×(x,y,z) in input pixels, 1 = presence 0..1,
+  2 = handedness, 3 = world landmarks. No palm detector: `hand::HandRoi::from_pose` crops a rotated square from the
+  forearm (side 1.3 × forearm, min 0.45 × torso, center 0.3 × side past the wrist, fingers up). Loaded into the pose
+  model's ORT `Environment` (`PoseEstimator::env()`, `Environment` is a cheap `Clone`/Arc). Runs on the smoothed pose.
+  Release cost ≈ 3.3 ms per hand (≈ 6.5 ms both) vs. pose ≈ 5.5 ms. `MIN_PRESENCE` 0.5.
 - **ONNX Runtime: `ort` 2.0.0-rc.15** with `default-features = false` and
   `["std", "download-binaries", "copy-dylibs", "tls-rustls", "api-31"]`. The default
   `tls-native` needs OpenSSL dev headers + pkg-config, which aren't installed. rustls avoids that.
@@ -251,6 +258,11 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   to the torso) doesn't change when the body turns about the vertical axis. Lengths do.
 - **Wrist confidence is often only 0.25–0.6** at full-body distance (640x480, Lightning), so it hovers around
   `MIN_SCORE`. Use the wrist when visible and fall back to the elbow. The mapper's dropout grace handles the rest.
+- **Hand landmarks at 640x480 work better than expected** (live test 2026-12-20): hand crops are only 50–100 camera px,
+  yet fingers and fists are recognizable. Best with arms stretched to the side and when standing closer than full-body
+  distance. Weak spots: arm hanging at the side (hand edge-on against dark clothes, presence 0.1–0.5), arm stretched
+  sideways with the hand edge-on (presence 0.04 at times), and raised hands near the head where MoveNet loses the wrist
+  (no forearm → no crop at all). The pose-based crop also lands beside the hand when the wrist is bent.
 - **Gestures must not overlap.** Live test: a "raise hand" with the elbow out has a horizontal upper arm, so an
   elbow-based "arm out" and a wrist-height "hand up" fired together. Define gestures on the same geometric quantity
   (arm direction) with thresholds that can't both be met, and use the whole arm (shoulder → wrist).

@@ -14,7 +14,9 @@ use std::{
 use anyhow::Result;
 
 use crate::{
+    angles::Side,
     gamepad::{GamepadState, VirtualGamepad},
+    hand::{Hand, HandEstimator, HandRoi, MODEL_PATH as HAND_MODEL_PATH},
     mapping::{Binding, ControlState, Mapper},
     motion::FloorTracker,
     pose::{Joint, MODEL_PATH, Pose, PoseConfig, PoseEstimator},
@@ -67,6 +69,9 @@ pub struct Frame {
     pub raw_pose: Option<Pose>,
     /// One state per binding, in binding order.
     pub controls: Vec<ControlState>,
+    /// Hand model results this frame, one per side whose forearm is visible
+    /// (check [`Hand::found`]).
+    pub hands: Vec<Hand>,
 }
 
 /// State shared between the capture thread and the UI.
@@ -79,6 +84,8 @@ pub struct Shared {
     pub fps: f32,
     /// Time the pose model took on the last frame.
     pub inference_ms: f32,
+    /// Time the hand model took on the last frame (both hands).
+    pub hand_ms: f32,
     /// Why pose estimation is unavailable, if it is.
     pub pose_error: Option<String>,
     /// Smoothing parameters; the UI may change them at any time.
@@ -157,6 +164,16 @@ fn capture_loop(
             None
         }
     };
+    let mut hand_estimator = match &estimator {
+        Some(e) => match HandEstimator::load(e.env(), HAND_MODEL_PATH, PoseConfig::default()) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                shared.lock().unwrap().pose_error = Some(format!("Hand model: {e:#}"));
+                None
+            }
+        },
+        None => None,
+    };
     camera.open_stream()?;
 
     let fmt = camera.camera_format();
@@ -210,6 +227,33 @@ fn capture_loop(
             .as_ref()
             .map(|p| smoother.smooth(p, dt, height as f32, s.smoothing));
         let controls = mapper.update(pose.as_ref(), dt, s.calibration).to_vec();
+        drop(s);
+
+        let started = Instant::now();
+        let mut hands = Vec::new();
+        let mut hand_error = None;
+        if let (Some(h), Some(p)) = (&mut hand_estimator, &pose) {
+            for side in [Side::Left, Side::Right] {
+                let Some(roi) = HandRoi::from_pose(p, side) else {
+                    continue;
+                };
+                match h.estimate(width, height, image.as_raw(), side, roi) {
+                    Ok(hand) => hands.push(hand),
+                    Err(e) => {
+                        hand_error = Some(format!("Hand estimation: {e:#}"));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(e) = hand_error {
+            shared.lock().unwrap().pose_error = Some(e);
+            hand_estimator = None;
+        }
+        let hand_ms = started.elapsed().as_secs_f32() * 1000.0;
+
+        let mut s = shared.lock().unwrap();
+        s.hand_ms = hand_ms;
         if let Some(log) = &mut signal_log {
             log.write(pose.as_ref(), &mapper, &controls);
         }
@@ -242,6 +286,7 @@ fn capture_loop(
             controls,
             pose,
             raw_pose,
+            hands,
         });
         let elapsed = window.elapsed().as_secs_f32();
         if elapsed >= 1.0 {
