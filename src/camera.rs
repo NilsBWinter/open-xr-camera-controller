@@ -16,6 +16,7 @@ use anyhow::Result;
 use crate::{
     gamepad::{GamepadState, VirtualGamepad},
     mapping::{Binding, ControlState, Mapper},
+    motion::FloorTracker,
     pose::{Joint, MODEL_PATH, Pose, PoseConfig, PoseEstimator},
     signals::{Calibration, Signal},
     smoothing::{PoseSmoother, SmoothingConfig},
@@ -210,7 +211,7 @@ fn capture_loop(
             .map(|p| smoother.smooth(p, dt, height as f32, s.smoothing));
         let controls = mapper.update(pose.as_ref(), dt, s.calibration).to_vec();
         if let Some(log) = &mut signal_log {
-            log.write(pose.as_ref(), &mapper.bindings, &controls);
+            log.write(pose.as_ref(), &mapper, &controls);
         }
 
         if s.gamepad_enabled != gamepad_enabled {
@@ -290,7 +291,9 @@ impl SignalLog {
         })
     }
 
-    fn write(&mut self, pose: Option<&Pose>, bindings: &[Binding], controls: &[ControlState]) {
+    fn write(&mut self, pose: Option<&Pose>, mapper: &Mapper, controls: &[ControlState]) {
+        let bindings = &mapper.bindings;
+        let floor: &FloorTracker = mapper.floor();
         use std::io::Write;
         let fmt = |v: Option<f32>| v.map_or(String::new(), |v| format!("{v:.3}"));
         if !self.header_written {
@@ -303,6 +306,7 @@ impl SignalLog {
             );
             header.extend(bindings.iter().map(|b| format!("out {}", b.target.label())));
             header.extend(Self::EXTRA.iter().map(|s| s.name()));
+            header.extend(["feet rise".to_string(), "jump (shoulder rise)".to_string()]);
             header.extend(Self::JOINTS.iter().map(|j| format!("score {j:?}")));
             let _ = writeln!(self.out, "{}", header.join(","));
         }
@@ -314,6 +318,8 @@ impl SignalLog {
                 .iter()
                 .map(|s| fmt(pose.and_then(|p| s.value(p)))),
         );
+        row.push(fmt(pose.and_then(|p| floor.feet_rise(p))));
+        row.push(fmt(pose.and_then(|p| floor.jump(p))));
         row.extend(
             Self::JOINTS
                 .iter()

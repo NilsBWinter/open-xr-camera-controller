@@ -73,7 +73,8 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 | 2b | Hand state: open vs. closed per hand (no fine finger tracking needed). Idea: crop around MoveNet wrists → small hand-landmark model (e.g. MediaPipe 21-point) → classify from finger geometry | planned (user requirement) |
 | 3.1+3.2 | One Euro keypoint smoothing (tunable in UI) + 2D joint angles (shoulder, elbow, hip, knee × L/R) in side panel and on image (v0.3.0, PR #3) | user-tested 2026-12-20: angles look right; default smoothing OK |
 | 3.3 | Generic input-mapping layer: body signals → controls (buttons with hysteresis, axes with range + dead zone), bindings as data, live Controls panel, sideways position + Set center (v0.4.0, PR #4) | user-tested 2026-12-20: arm gestures, position, panel OK |
-| 4 | Output: virtual gamepad via Linux uinput (`evdev` crate), Xbox-style buttons + sticks (v0.5.0, `feature/virtual-gamepad`) | built; live-tested with the pad monitor 2026-12-20; **game test pending (user)** |
+| 4 | Output: virtual gamepad via Linux uinput (`evdev` crate), Xbox-style buttons + sticks (v0.5.0, PR #5) | done; browser test (controllertest.io) by user 2026-12-20: recognized, X fired |
+| 4a | Whole-body moves: jump (A), squat (X), step pulses on the left stick, jump lock + step lock (v0.6.0, `feature/jump`) | user-tested with signal logs 2026-12-20; game test pending |
 | 5 | Output: VR controllers (Valve Index style) via a SteamVR/OpenVR driver fed by the app over local IPC. Needs 3D hand position + orientation, hand open/closed (2b) for grip/trigger | planned |
 | 6 | Tracking-data API for other apps (e.g. OSC/UDP or WebSocket) | idea |
 | 7 | Mapping profiles (TOML) per game + mapping editor in the UI | planned |
@@ -118,15 +119,28 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   The UI owns it and pushes it into `Shared` each frame, like `SmoothingConfig`. A yellow line on the video marks the center.
 - `src/mapping.rs`: `Binding { signal, kind, target }`. `ControlKind::Button { on, off }` with hysteresis
   (`on > off` → triggers on high values, `on < off` → on low values). `ControlKind::Axis { from, to,
-  bipolar, deadzone }` (`to < from` inverts, output rescaled after the dead zone). `Target` = Xbox-style
+  bipolar, deadzone, recenter }` (`to < from` inverts, output rescaled after the dead zone; `recenter` > 0 s =
+  high-pass: the neutral point follows the signal with that time constant, so a step gives a stick *pulse*
+  and standing still is neutral; the neutral is re-learned after a dropout). `Target` = Xbox-style
   controls (A/B/X/Y, bumpers, Start/Select, D-pad, sticks −1..1, triggers 0..1). **Safety rule:** signal
   missing for longer than `DROPOUT_GRACE` (0.25 s) → button released, axis neutral; shorter dropouts hold
   the last output (prevents flicker from single low-confidence frames). `Mapper` runs on the capture thread (outputs must work
   without the UI). The App owns `bindings` and passes a clone to `CameraWorker::start`. `Frame.controls` has
   one `ControlState { signal, output }` per binding.
-- Default mapping (`default_bindings()`): right/left arm raised (ArmRaise on 60° / off 45°) → A/B;
-  right/left arm out sideways (ArmOut on 0.9 / off 0.75) → RB/LB; squat (KneesAngle on 130° / off 150°) → X;
-  step sideways (BodyX −0.4..0.4) → left stick X (dead zone 0.35); lean (−0.25..0.25, dead zone 0.2) → right stick X. **Triggers are unmapped** (see gotchas).
+  **Locks** (after all bindings are evaluated): `JUMP_LOCK` — while the Jump binding is on and 0.4 s after,
+  every other output is 0 (arm swing, landing squat); `STEP_LOCK` — while the BodyX axis is non-zero and
+  0.8 s after, Lean outputs are 0 (a step tilts the torso). Held gestures resume after a lock.
+- `src/motion.rs`: `FloorTracker` (owned by the `Mapper`) = stateful signals. Floor per foot from ankle y:
+  follows lower feet fast (0.1 s), higher feet slowly (0.6 s); relearned when ankles reappear after > 0.3 s
+  (a stale floor faked jumps); forgotten after 3 s (bridges a deep squat, where ankle confidence drops to
+  0.2). Resting shoulder level: follows up fast (0.25 s), down very slowly (10 s), frozen while the feet are
+  off the floor. `jump()` = shoulder rise above rest in body units, only while both feet rise > 0.07
+  (`feet_rise()`). `shoulder_height()` = shoulders above the remembered floor in shoulder widths (glitch guard:
+  width ≥ 0.3 body units). `Signal::Jump` and the mapper's `ShoulderHeight` come from here.
+- Default mapping (`default_bindings()`): right arm raised (ArmRaise on 60° / off 45°) → **Y**, left → B;
+  right/left arm out sideways (ArmOut on 0.9 / off 0.75) → RB/LB; **jump (shoulder rise on 0.25 / off 0.12) → A**;
+  **squat (ShoulderHeight on 3.1 / off 3.25 shoulder widths) → X**; step sideways (BodyX −0.2..0.2, dead zone 0.25,
+  recenter 0.8 s) → left stick X; lean (−0.25..0.25, dead zone 0.2) → right stick X. **Triggers are unmapped** (see gotchas).
   Raise and out are **geometrically exclusive**: above 45° elevation ArmOut ≤ cos 45° = 0.71, below its 0.75 off-threshold.
 - `src/gamepad.rs`: `VirtualGamepad` = uinput device "Open XR Camera Controller" with **Xbox 360 USB ids
   (045e:028e)** so games/SDL/Steam know the layout. Keys BTN_SOUTH/EAST/NORTH/WEST (A/B/X/Y), TL/TR, START/SELECT
@@ -144,6 +158,11 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - **Readout rate:** displayed numbers (control values, angles, positions) refresh every `READOUT_INTERVAL`
   (150 ms, user-tuned: 33 ms is tiring, 250 ms felt slightly slow) from `readout_pose`/`readout_controls`. Lights, bars and
   skeleton stay live at camera rate.
+- **Signal log for tuning:** run with `OXR_SIGNAL_LOG=<file.csv>` and the capture loop writes one CSV row per
+  frame: every bound signal value and output, extra signals (Squat, ShoulderHeight, KneesAngle), feet rise,
+  shoulder-rise jump, and joint confidences. Workflow that worked: ask the user for a scripted sequence
+  (stand 5 s, 3 squats, 3 jumps, steps, lean), then list output transitions and bucket the values in
+  0.5 s windows with Python. Thresholds were set from these numbers, not guessed.
 - **Self-screenshots for debugging:** run with `OXR_SCREENSHOT_DIR=<dir>` and the app saves its own window
   every 250 ms as `shot-NNNN.ppm` (max 400) via `ctx.request_screenshot`. Convert with Python PIL
   (`python3 -I`, available) to PNG and view them; compare crops across shots to detect layout jitter.
@@ -247,6 +266,19 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   so a character would creep. Now 0.35.
 - In the pad log, events of one frame come in a batch (keys in BUTTONS order, then axes); a press and a release in
   the same batch is a transition, not an overlap. The monitor doesn't print SYN boundaries.
+- **Frontal squats can't use the knee angle or hips:** from the front the knees bend toward the camera (2D knee
+  angle stays ~170°), and in a deep squat hips, knees *and ankles* drop below `MIN_SCORE`. Shoulders stay visible,
+  so squat = shoulder height above the remembered floor (user data: standing 3.3–4.0 sw, half squat ≤ 3.0,
+  deep 1.7–2.6). A learned "standing hip height" with fast-up/slow-down failed: turning sideways shrank the
+  shoulder-width unit, the learned value jumped up and X stayed on.
+- **Jumps: ankles alone are too noisy** (standing noise up to 0.09 bu, the user's jumps 0.10–0.16 bu). Shoulders
+  rise 0.35–0.54 bu in a jump and are tracked reliably; the ankles only confirm "feet off the floor".
+- **Moves fire other gestures:** a step tilts the torso (lean), arm swing and the landing squat around a jump
+  (handled by the locks). Arm swing and the crouch *before* takeoff still fire briefly (≤ 0.25 s), because
+  the jump isn't detected yet; preventing that would need delaying all buttons = input lag. Lean also fires
+  a little during squats (not muted yet).
+- **Position → stick must be a pulse, not a level** (user): a level-mapped stick keeps the character walking
+  while the player stands off-center. Recentering axis (high-pass) solved it; Set center is no longer needed for it.
 - Gesture thresholds (step 3.3+) must use hysteresis (separate on/off thresholds) and operate on the
   smoothed pose.
 
@@ -277,4 +309,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - 2026-12-20: Future feature (user): placement guide / setup calibration so the person stands where body tracking recognizes them well (roadmap #8).
 - 2026-12-20: Step 4: uinput gamepad as Xbox 360 clone, output off by default, toggled in the toolbar.
 - 2026-12-20: Live pad test: gestures separate per arm; step dead zone 0.25 → 0.35; elbow → trigger bindings removed.
+- 2026-12-20: Jump → A (standard jump button), right arm raise moved to Y. User wanted jump + step pulses.
+- 2026-12-20: Squat via shoulder height above the remembered floor; jump via shoulder rise gated by feet; jump
+  lock (user idea) and step lock. All thresholds from logged user data (`OXR_SIGNAL_LOG`).
 - 2026-12-20: Tentative plan for later: MoveNet (17 COCO keypoints) via `ort`, gamepad via `evdev` uinput.

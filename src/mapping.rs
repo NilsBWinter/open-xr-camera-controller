@@ -21,6 +21,10 @@ pub const DROPOUT_GRACE: f32 = 0.25;
 /// are released: a jump swings the arms and landing is a short squat, which
 /// would otherwise fire other buttons (user request, live log 2026-12-20).
 pub const JUMP_LOCK: f32 = 0.4;
+/// While a step is detected (body position axis active) and this long after
+/// it (s), lean is muted: stepping sideways tilts the upper body, which fired
+/// the lean stick on every step (live log 2026-12-20; 0.3 s was too short).
+pub const STEP_LOCK: f32 = 0.8;
 
 /// Controls of a virtual Xbox-style gamepad.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,10 +153,11 @@ pub fn default_bindings() -> Vec<Binding> {
         // Jump on A, the usual jump button. Both feet must leave the floor.
         Binding {
             signal: Signal::Jump,
-            // Measured: standing noise ≤ 0.09, jumps peaked at 0.14 and 0.21.
+            // Shoulder rise in body units while both feet are off the floor.
+            // Provisional, to be checked against logged jumps.
             kind: Button {
-                on: 0.13,
-                off: 0.07,
+                on: 0.25,
+                off: 0.12,
             },
             target: Target::A,
         },
@@ -168,8 +173,8 @@ pub fn default_bindings() -> Vec<Binding> {
         Binding {
             signal: Signal::BodyX,
             kind: Axis {
-                from: -0.3,
-                to: 0.3,
+                from: -0.2,
+                to: 0.2,
                 bipolar: true,
                 deadzone: 0.25,
                 // A step pushes the stick for ~1 s; standing still = neutral.
@@ -204,6 +209,8 @@ pub struct Mapper {
     floor: FloorTracker,
     /// Remaining jump-lock time (s), see [`JUMP_LOCK`].
     jump_lock: f32,
+    /// Remaining step-lock time (s), see [`STEP_LOCK`].
+    step_lock: f32,
 }
 
 impl Mapper {
@@ -218,7 +225,13 @@ impl Mapper {
             neutral,
             floor: FloorTracker::default(),
             jump_lock: 0.0,
+            step_lock: 0.0,
         }
+    }
+
+    /// The floor/jump tracker, for debug logging.
+    pub fn floor(&self) -> &FloorTracker {
+        &self.floor
     }
 
     /// Updates all controls from `pose` (`None` = nobody detected). `dt` is
@@ -235,7 +248,7 @@ impl Mapper {
         for (((binding, state), missing_for), neutral) in iter {
             let signal = pose
                 .and_then(|p| match binding.signal {
-                    Signal::Jump => floor.jump_height(p),
+                    Signal::Jump => floor.jump(p),
                     Signal::ShoulderHeight => floor.shoulder_height(p),
                     s => s.value(p),
                 })
@@ -298,6 +311,24 @@ impl Mapper {
         if self.jump_lock > 0.0 {
             for (b, s) in self.bindings.iter().zip(&mut self.states) {
                 if b.signal != Signal::Jump {
+                    s.output = 0.0;
+                }
+            }
+        }
+
+        let stepping = self
+            .bindings
+            .iter()
+            .zip(&self.states)
+            .any(|(b, s)| b.signal == Signal::BodyX && s.output != 0.0);
+        self.step_lock = if stepping {
+            STEP_LOCK
+        } else {
+            (self.step_lock - dt).max(0.0)
+        };
+        if self.step_lock > 0.0 {
+            for (b, s) in self.bindings.iter().zip(&mut self.states) {
+                if b.signal == Signal::Lean {
                     s.output = 0.0;
                 }
             }

@@ -29,6 +29,18 @@ const MIN_SHOULDER_WIDTH: f32 = 0.3;
 /// Long enough to bridge a deep squat, where ankle confidence drops below
 /// the visibility threshold (live log 2026-12-20: 0.21–0.26).
 const FORGET_AFTER: f32 = 3.0;
+/// Resting shoulder level, while the feet are on the floor: follows rising
+/// shoulders quickly (shrug, standing up straight)…
+const REST_UP: f32 = 0.25;
+/// …and sinking ones slowly, so after a squat it is still near standing
+/// level and standing up isn't a jump (live log 2026-12-20). Frozen while
+/// the feet are off the floor.
+const REST_DOWN: f32 = 10.0;
+/// Both feet must be at least this far above the floor (body units) for a
+/// shoulder rise to count as a jump. Low on purpose: the ankles are noisy,
+/// so they only confirm "feet off the floor"; the shoulders measure height.
+/// (Ankle noise while standing reached 0.07, real jumps 0.10–0.12.)
+const FEET_GATE: f32 = 0.07;
 
 #[derive(Debug, Default)]
 pub struct FloorTracker {
@@ -36,6 +48,8 @@ pub struct FloorTracker {
     /// at different distances to the camera rest at different image heights.
     floor: [Option<f32>; 2],
     missing_for: f32,
+    /// Resting shoulder level (image y of the shoulder center).
+    shoulder_rest: Option<f32>,
 }
 
 impl FloorTracker {
@@ -62,11 +76,37 @@ impl FloorTracker {
                 }
             });
         }
+        let Some(pose) = pose else { return };
+        let shoulders = shoulder_y(pose);
+        let feet_down = self.feet_rise(pose).is_none_or(|r| r < FEET_GATE);
+        self.shoulder_rest = match (self.shoulder_rest, shoulders) {
+            (_, None) => None,
+            (None, Some(y)) => Some(y),
+            (Some(rest), Some(y)) if feet_down => {
+                // Image y grows downward: y < rest means the shoulders rose.
+                let tau = if y < rest { REST_UP } else { REST_DOWN };
+                Some(follow(rest, y, tau, dt))
+            }
+            (rest, Some(_)) => rest, // airborne: keep the pre-jump level
+        };
+    }
+
+    /// Jump height in body units: how far the shoulders rose above their
+    /// resting level, counted only while both feet are off the floor.
+    /// Shoulders are tracked far more reliably than ankles and rise more in
+    /// a jump (live log 2026-12-20: feet 0.13–0.16, shoulders much more);
+    /// the feet condition rules out standing up from a squat or shrugging.
+    pub fn jump(&self, pose: &Pose) -> Option<f32> {
+        let feet = self.feet_rise(pose)?;
+        if feet < FEET_GATE {
+            return Some(0.0);
+        }
+        Some((self.shoulder_rest? - shoulder_y(pose)?) / body_unit(pose)?)
     }
 
     /// How far *both* feet are above the floor, in body units: the lower
     /// foot counts, so lifting one foot (a step) stays near 0.
-    pub fn jump_height(&self, pose: &Pose) -> Option<f32> {
+    pub fn feet_rise(&self, pose: &Pose) -> Option<f32> {
         let [l, r] = ankles(pose)?;
         let rise_l = self.floor[0]? - l;
         let rise_r = self.floor[1]? - r;
@@ -92,6 +132,13 @@ impl FloorTracker {
 /// Exponential approach of `from` toward `to` with time constant `tau`.
 fn follow(from: f32, to: f32, tau: f32, dt: f32) -> f32 {
     from + (to - from) * (1.0 - (-dt / tau).exp())
+}
+
+/// Image y of the shoulder center, if both shoulders are visible.
+fn shoulder_y(pose: &Pose) -> Option<f32> {
+    let l = visible(pose, Joint::LeftShoulder)?;
+    let r = visible(pose, Joint::RightShoulder)?;
+    Some((l.y + r.y) / 2.0)
 }
 
 /// Image y of the left and right ankle, if both are visible.
@@ -126,14 +173,16 @@ mod tests {
         let mut t = FloorTracker::default();
         let mut p = standing(); // body unit 100 px
         settle(&mut t, &p, 1.0);
-        assert!(t.jump_height(&p).unwrap().abs() < 1e-3);
+        assert!(t.feet_rise(&p).unwrap().abs() < 1e-3);
         // Whole body 30 px up for 0.2 s.
         for j in &mut p.keypoints {
             j.y -= 30.0;
         }
         settle(&mut t, &p, 0.2);
-        let h = t.jump_height(&p).unwrap();
-        assert!(h > 0.2, "jump height {h}");
+        let h = t.feet_rise(&p).unwrap();
+        assert!(h > 0.2, "feet rise {h}");
+        // Shoulders kept their pre-jump rest level: full 0.3 body units.
+        assert!((t.jump(&p).unwrap() - 0.3).abs() < 1e-3);
     }
 
     #[test]
@@ -144,14 +193,14 @@ mod tests {
         // One foot lifted (a step).
         shift(&mut p, &[Joint::LeftAnkle], -40.0);
         t.update(Some(&p), DT);
-        assert!(t.jump_height(&p).unwrap().abs() < 0.01);
+        assert!(t.feet_rise(&p).unwrap().abs() < 0.01);
         // Hips rise (standing up from a squat), feet stay down.
         let mut t = FloorTracker::default();
         let mut p = standing();
         settle(&mut t, &p, 1.0);
         shift(&mut p, &[Joint::LeftHip, Joint::RightHip], -40.0);
         t.update(Some(&p), DT);
-        assert!(t.jump_height(&p).unwrap().abs() < 0.01);
+        assert!(t.feet_rise(&p).unwrap().abs() < 0.01);
     }
 
     #[test]
@@ -162,11 +211,11 @@ mod tests {
         // Closer to the camera: feet lower in the image. Adapts fast.
         shift(&mut p, &[Joint::LeftAnkle, Joint::RightAnkle], 40.0);
         settle(&mut t, &p, 0.5);
-        assert!(t.jump_height(&p).unwrap().abs() < 0.01);
+        assert!(t.feet_rise(&p).unwrap().abs() < 0.01);
         // Back again: feet higher. Adapts within a few seconds.
         shift(&mut p, &[Joint::LeftAnkle, Joint::RightAnkle], -40.0);
         settle(&mut t, &p, 4.0);
-        assert!(t.jump_height(&p).unwrap().abs() < 0.01);
+        assert!(t.feet_rise(&p).unwrap().abs() < 0.01);
     }
 
     #[test]
@@ -176,7 +225,7 @@ mod tests {
         settle(&mut t, &p, 0.5);
         let mut hidden = p.clone();
         hidden.keypoints[Joint::LeftAnkle as usize].score = 0.0;
-        assert_eq!(t.jump_height(&hidden), None);
+        assert_eq!(t.feet_rise(&hidden), None);
         settle(&mut t, &hidden, FORGET_AFTER + 0.5);
         assert_eq!(t.floor, [None, None]);
     }
@@ -206,7 +255,7 @@ mod tests {
         shift(&mut p, &[Joint::LeftAnkle, Joint::RightAnkle], -30.0);
         t.update(Some(&p), DT);
         assert!(
-            t.jump_height(&p).unwrap().abs() < 1e-3,
+            t.feet_rise(&p).unwrap().abs() < 1e-3,
             "stale floor faked a jump"
         );
     }
@@ -218,5 +267,24 @@ mod tests {
         settle(&mut t, &p, 1.0);
         p.keypoints[Joint::LeftShoulder as usize].x = 262.0; // 2 px wide
         assert_eq!(t.shoulder_height(&p), None);
+    }
+
+    #[test]
+    fn shoulders_rising_with_feet_down_is_not_a_jump() {
+        let mut t = FloorTracker::default();
+        let mut p = standing();
+        settle(&mut t, &p, 1.0);
+        // Squat held for 2 s (shoulders down)...
+        shift(&mut p, &[Joint::LeftShoulder, Joint::RightShoulder], 60.0);
+        settle(&mut t, &p, 2.0);
+        // ...then standing up fast: shoulders rise, feet stay on the floor.
+        shift(&mut p, &[Joint::LeftShoulder, Joint::RightShoulder], -60.0);
+        t.update(Some(&p), DT);
+        assert_eq!(t.jump(&p), Some(0.0));
+        // Even if ankle noise opens the feet gate, the rest level stayed
+        // near standing height, so the rise is small.
+        shift(&mut p, &[Joint::LeftAnkle, Joint::RightAnkle], -8.0);
+        let rise = t.jump(&p).unwrap();
+        assert!(rise < 0.25, "rise {rise}");
     }
 }
