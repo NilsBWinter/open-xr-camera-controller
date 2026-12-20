@@ -378,7 +378,10 @@ impl App {
                     let shown = self.readout_controls.get(i).and_then(|c| c.signal);
                     fixed_width(ui, 44.0, |ui| ui.strong(b.target.label()));
                     let rule = match b.kind {
-                        ControlKind::Button { on, off } => format!("on {on} · off {off}"),
+                        ControlKind::Button { on, off, hold } if hold > 0.0 => {
+                            format!("on {on} · off {off} · hold {hold} s")
+                        }
+                        ControlKind::Button { on, off, .. } => format!("on {on} · off {off}"),
                         ControlKind::Axis {
                             from, to, recenter, ..
                         } if recenter > 0.0 => {

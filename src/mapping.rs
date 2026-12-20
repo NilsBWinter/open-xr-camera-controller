@@ -83,8 +83,10 @@ pub enum ControlKind {
     /// Pressed when the signal crosses `on`, released when it crosses back
     /// past `off`. If `on > off` the button triggers on high values, if
     /// `on < off` on low values (e.g. a bending angle). The gap between
-    /// the two prevents flicker.
-    Button { on: f32, off: f32 },
+    /// the two prevents flicker. With `hold > 0` (seconds) the condition must
+    /// stay true that long before the button presses: for deliberate
+    /// gestures like Start that must never fire by accident.
+    Button { on: f32, off: f32, hold: f32 },
     /// Maps signal `from..=to` linearly to the output range (`to < from` is
     /// allowed and inverts the direction). Bipolar axes output -1..1 (center
     /// at the middle of the range), others 0..1. Output magnitudes below
@@ -130,6 +132,7 @@ pub fn default_bindings() -> Vec<Binding> {
             kind: Button {
                 on: 60.0,
                 off: 45.0,
+                hold: 0.0,
             },
             target: Target::Y,
         },
@@ -138,17 +141,26 @@ pub fn default_bindings() -> Vec<Binding> {
             kind: Button {
                 on: 60.0,
                 off: 45.0,
+                hold: 0.0,
             },
             target: Target::B,
         },
         Binding {
             signal: Signal::ArmOut(Side::Right),
-            kind: Button { on: 0.9, off: 0.75 },
+            kind: Button {
+                on: 0.9,
+                off: 0.75,
+                hold: 0.0,
+            },
             target: Target::RightBumper,
         },
         Binding {
             signal: Signal::ArmOut(Side::Left),
-            kind: Button { on: 0.9, off: 0.75 },
+            kind: Button {
+                on: 0.9,
+                off: 0.75,
+                hold: 0.0,
+            },
             target: Target::LeftBumper,
         },
         // Jump on A, the usual jump button. Both feet must leave the floor.
@@ -159,6 +171,7 @@ pub fn default_bindings() -> Vec<Binding> {
             kind: Button {
                 on: 0.25,
                 off: 0.12,
+                hold: 0.0,
             },
             target: Target::A,
         },
@@ -168,7 +181,11 @@ pub fn default_bindings() -> Vec<Binding> {
         // ≤ 3.0, deep squat 2.1–2.4.
         Binding {
             signal: Signal::ShoulderHeight,
-            kind: Button { on: 3.1, off: 3.25 },
+            kind: Button {
+                on: 3.1,
+                off: 3.25,
+                hold: 0.0,
+            },
             target: Target::X,
         },
         Binding {
@@ -193,6 +210,18 @@ pub fn default_bindings() -> Vec<Binding> {
                 recenter: 0.0,
             },
             target: Target::RightStickX,
+        },
+        // Start: both arms up, held for 1 s. Needed to restart games (the
+        // Godot test demo waits at game over for Start). The hold keeps it
+        // from firing during play; Y and B still fire while the arms go up.
+        Binding {
+            signal: Signal::BothArmsRaised,
+            kind: Button {
+                on: 60.0,
+                off: 45.0,
+                hold: 1.0,
+            },
+            target: Target::Start,
         },
         // Closing a hand pulls its trigger, analog: half-closed = half
         // pressed (a grip for VR later). Logged 2026-12-20: fist 0.7–1.0,
@@ -232,6 +261,9 @@ pub struct Mapper {
     missing_for: Vec<f32>,
     /// Moving neutral point of each recentering axis.
     neutral: Vec<Option<f32>>,
+    /// Per button: how long its condition has been true (`None` = false).
+    /// Separate from the output because of the hold time.
+    active_for: Vec<Option<f32>>,
     floor: FloorTracker,
     /// Remaining jump-lock time (s), see [`JUMP_LOCK`].
     jump_lock: f32,
@@ -244,7 +276,9 @@ impl Mapper {
         let states = vec![ControlState::default(); bindings.len()];
         let missing_for = vec![0.0; bindings.len()];
         let neutral = vec![None; bindings.len()];
+        let active_for = vec![None; bindings.len()];
         Self {
+            active_for,
             bindings,
             states,
             missing_for,
@@ -276,8 +310,9 @@ impl Mapper {
             .iter()
             .zip(&mut self.states)
             .zip(&mut self.missing_for)
-            .zip(&mut self.neutral);
-        for (((binding, state), missing_for), neutral) in iter {
+            .zip(&mut self.neutral)
+            .zip(&mut self.active_for);
+        for ((((binding, state), missing_for), neutral), active_for) in iter {
             let signal = match binding.signal {
                 Signal::HandOpen(side) => hands
                     .iter()
@@ -296,6 +331,7 @@ impl Mapper {
                 *missing_for += dt;
                 if *missing_for > DROPOUT_GRACE {
                     *neutral = None; // re-learn where the person is
+                    *active_for = None; // a hold starts over
                 }
             }
             let output = match signal {
@@ -303,16 +339,21 @@ impl Mapper {
                 None if *missing_for <= DROPOUT_GRACE => state.output,
                 None => 0.0, // release / neutral
                 Some(v) => match binding.kind {
-                    ControlKind::Button { on, off } => {
-                        let pressed = state.output > 0.5;
-                        let pressed = if on >= off {
-                            if pressed { v > off } else { v >= on }
-                        } else if pressed {
+                    ControlKind::Button { on, off, hold } => {
+                        let was = active_for.is_some();
+                        let active = if on >= off {
+                            if was { v > off } else { v >= on }
+                        } else if was {
                             v < off
                         } else {
                             v <= on
                         };
-                        if pressed { 1.0 } else { 0.0 }
+                        *active_for = active.then(|| active_for.map_or(0.0, |t| t + dt));
+                        if active_for.is_some_and(|t| t >= hold) {
+                            1.0
+                        } else {
+                            0.0
+                        }
                     }
                     ControlKind::Axis {
                         from,
@@ -397,7 +438,7 @@ mod tests {
     fn button(on: f32, off: f32) -> Mapper {
         Mapper::new(vec![Binding {
             signal: Signal::HandHeight(Side::Right),
-            kind: ControlKind::Button { on, off },
+            kind: ControlKind::Button { on, off, hold: 0.0 },
             target: Target::A,
         }])
     }
@@ -438,6 +479,33 @@ mod tests {
             run(&mut m, &[0.0, -0.4, -0.6, -0.4, -0.2]),
             [0.0, 0.0, 1.0, 1.0, 0.0]
         );
+    }
+
+    #[test]
+    fn held_button_presses_only_after_the_hold_time() {
+        let mut m = Mapper::new(vec![Binding {
+            signal: Signal::HandHeight(Side::Right),
+            kind: ControlKind::Button {
+                on: 0.5,
+                off: 0.3,
+                hold: 1.0,
+            },
+            target: Target::Start,
+        }]);
+        let mut run = |h: f32, secs: f32| {
+            let mut out = 0.0;
+            for _ in 0..(secs / DT).round() as usize {
+                out =
+                    m.update(Some(&with_hand_height(h)), &[], DT, Calibration::default())[0].output;
+            }
+            out
+        };
+        assert_eq!(run(0.6, 0.5), 0.0, "not yet held long enough");
+        // Dipping between off and on keeps the hold running (hysteresis).
+        assert_eq!(run(0.4, 0.3), 0.0);
+        assert_eq!(run(0.6, 0.3), 1.0, "held 1.1 s in total");
+        assert_eq!(run(0.2, 0.1), 0.0, "released below off");
+        assert_eq!(run(0.6, 0.5), 0.0, "a new hold starts over");
     }
 
     #[test]
@@ -509,12 +577,17 @@ mod tests {
                 kind: ControlKind::Button {
                     on: 0.13,
                     off: 0.07,
+                    hold: 0.0,
                 },
                 target: Target::A,
             },
             Binding {
                 signal: Signal::HandHeight(Side::Right),
-                kind: ControlKind::Button { on: 0.4, off: 0.25 },
+                kind: ControlKind::Button {
+                    on: 0.4,
+                    off: 0.25,
+                    hold: 0.0,
+                },
                 target: Target::Y,
             },
         ]);

@@ -204,7 +204,11 @@ mod tests {
     fn binding(target: Target) -> Binding {
         Binding {
             signal: Signal::Lean,
-            kind: ControlKind::Button { on: 1.0, off: 0.0 },
+            kind: ControlKind::Button {
+                on: 1.0,
+                off: 0.0,
+                hold: 0.0,
+            },
             target,
         }
     }
