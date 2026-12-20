@@ -95,7 +95,10 @@ mod tests {
 
     #[test]
     fn invisible_or_degenerate_joints_give_none() {
-        let hidden = Keypoint { score: 0.1, ..kp(0.0, 0.0) };
+        let hidden = Keypoint {
+            score: 0.1,
+            ..kp(0.0, 0.0)
+        };
         assert!(angle_at(hidden, kp(1.0, 0.0), kp(2.0, 0.0)).is_none());
         assert!(angle_at(kp(1.0, 0.0), kp(1.0, 0.0), kp(2.0, 0.0)).is_none());
     }

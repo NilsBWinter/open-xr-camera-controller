@@ -16,11 +16,13 @@ use anyhow::Result;
 use crate::{
     mapping::{Binding, ControlState, Mapper},
     pose::{MODEL_PATH, Pose, PoseConfig, PoseEstimator},
+    signals::Calibration,
     smoothing::{PoseSmoother, SmoothingConfig},
 };
 use nokhwa::{
-    Camera, query,
+    Camera,
     pixel_format::RgbFormat,
+    query,
     utils::{
         ApiBackend, CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType,
         Resolution,
@@ -79,6 +81,8 @@ pub struct Shared {
     pub pose_error: Option<String>,
     /// Smoothing parameters; the UI may change them at any time.
     pub smoothing: SmoothingConfig,
+    /// Per-person calibration; the UI may change it at any time.
+    pub calibration: Calibration,
 }
 
 /// Runs a capture loop on its own thread until dropped.
@@ -198,7 +202,7 @@ fn capture_loop(
             width,
             height,
             rgb: image.into_raw(),
-            controls: mapper.update(pose.as_ref(), dt).to_vec(),
+            controls: mapper.update(pose.as_ref(), dt, s.calibration).to_vec(),
             pose,
             raw_pose,
         });

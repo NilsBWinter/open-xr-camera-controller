@@ -12,7 +12,7 @@
 
 use crate::angles::{AngleKind, Side};
 use crate::pose::Pose;
-use crate::signals::Signal;
+use crate::signals::{Calibration, Signal};
 
 /// How long a control keeps its last output while its signal is missing.
 pub const DROPOUT_GRACE: f32 = 0.25;
@@ -107,14 +107,22 @@ pub struct ControlState {
 pub fn default_bindings() -> Vec<Binding> {
     use ControlKind::*;
     vec![
+        // Arm raise vs. arm out: with these thresholds both can't be active
+        // at once (above 45° elevation ArmOut is below 0.71 < 0.75).
         Binding {
-            signal: Signal::HandHeight(Side::Right),
-            kind: Button { on: 0.4, off: 0.25 },
+            signal: Signal::ArmRaise(Side::Right),
+            kind: Button {
+                on: 60.0,
+                off: 45.0,
+            },
             target: Target::A,
         },
         Binding {
-            signal: Signal::HandHeight(Side::Left),
-            kind: Button { on: 0.4, off: 0.25 },
+            signal: Signal::ArmRaise(Side::Left),
+            kind: Button {
+                on: 60.0,
+                off: 45.0,
+            },
             target: Target::B,
         },
         Binding {
@@ -129,8 +137,21 @@ pub fn default_bindings() -> Vec<Binding> {
         },
         Binding {
             signal: Signal::KneesAngle,
-            kind: Button { on: 130.0, off: 150.0 },
+            kind: Button {
+                on: 130.0,
+                off: 150.0,
+            },
             target: Target::X,
+        },
+        Binding {
+            signal: Signal::BodyX,
+            kind: Axis {
+                from: -0.4,
+                to: 0.4,
+                bipolar: true,
+                deadzone: 0.25,
+            },
+            target: Target::LeftStickX,
         },
         Binding {
             signal: Signal::Lean,
@@ -140,7 +161,7 @@ pub fn default_bindings() -> Vec<Binding> {
                 bipolar: true,
                 deadzone: 0.2,
             },
-            target: Target::LeftStickX,
+            target: Target::RightStickX,
         },
         Binding {
             signal: Signal::Angle(AngleKind::Elbow, Side::Left),
@@ -186,10 +207,16 @@ impl Mapper {
 
     /// Updates all controls from `pose` (`None` = nobody detected). `dt` is
     /// the time since the previous update in seconds.
-    pub fn update(&mut self, pose: Option<&Pose>, dt: f32) -> &[ControlState] {
-        let iter = self.bindings.iter().zip(&mut self.states).zip(&mut self.missing_for);
+    pub fn update(&mut self, pose: Option<&Pose>, dt: f32, cal: Calibration) -> &[ControlState] {
+        let iter = self
+            .bindings
+            .iter()
+            .zip(&mut self.states)
+            .zip(&mut self.missing_for);
         for ((binding, state), missing_for) in iter {
-            let signal = pose.and_then(|p| binding.signal.value(p));
+            let signal = pose
+                .and_then(|p| binding.signal.value(p))
+                .map(|v| cal.apply(binding.signal, v));
             if signal.is_some() {
                 *missing_for = 0.0;
             } else {
@@ -265,7 +292,7 @@ mod tests {
     fn run(m: &mut Mapper, heights: &[f32]) -> Vec<f32> {
         heights
             .iter()
-            .map(|&h| m.update(Some(&with_hand_height(h)), DT)[0].output)
+            .map(|&h| m.update(Some(&with_hand_height(h)), DT, Calibration::default())[0].output)
             .collect()
     }
 
@@ -297,13 +324,18 @@ mod tests {
         let mut p = with_hand_height(0.5);
         p.keypoints[Joint::RightWrist as usize].score = 0.0;
         for _ in 0..5 {
-            assert_eq!(m.update(Some(&p), DT)[0].output, 1.0);
+            assert_eq!(
+                m.update(Some(&p), DT, Calibration::default())[0].output,
+                1.0
+            );
         }
         // Signal back: grace timer resets.
         run(&mut m, &[0.5]);
         // Nobody detected for longer than the grace period: released.
         let frames = (DROPOUT_GRACE / DT) as usize + 2;
-        let last = (0..frames).map(|_| m.update(None, DT)[0].output).last();
+        let last = (0..frames)
+            .map(|_| m.update(None, DT, Calibration::default())[0].output)
+            .last();
         assert_eq!(last, Some(0.0));
     }
 

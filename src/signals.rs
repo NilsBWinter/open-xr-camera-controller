@@ -15,6 +15,7 @@ use crate::pose::{Joint, Keypoint, MIN_SCORE, Pose};
 const TORSO_PER_SHOULDER_WIDTH: f32 = 1.4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(dead_code)] // signals not used by the default mapping stay available
 pub enum Signal {
     /// Joint angle in degrees (180 = straight).
     Angle(AngleKind, Side),
@@ -22,11 +23,22 @@ pub enum Signal {
     KneesAngle,
     /// Wrist height above the same-side shoulder, in body units (+ = above).
     HandHeight(Side),
-    /// How sideways the upper arm (shoulder → elbow) points, relative to the
-    /// torso: 1 = horizontal outward, 0 = hanging down or straight up,
-    /// negative = pointing across the body. Direction-based, so turning the body
-    /// (which shortens the arm in the image) doesn't change it.
+    /// How sideways the arm points, relative to the torso: 1 = horizontal
+    /// outward, 0 = hanging down or straight up, negative = across the body.
+    /// Direction-based, so turning the body (which shortens the arm in the
+    /// image) doesn't change it. See [`arm_direction`].
     ArmOut(Side),
+    /// Arm elevation in degrees relative to the torso: -90 = hanging down,
+    /// 0 = horizontal, 90 = straight up. Above 45° `ArmOut` is below 0.71,
+    /// so "arm raised" and "arm out" bindings can't both be active.
+    ArmRaise(Side),
+    /// Horizontal position of the body center (hips, or shoulders if the hips
+    /// aren't visible) in the frame: 0 = centered, ±1 = at the frame edge,
+    /// + = toward the person's right. For stepping sideways.
+    BodyX,
+    /// Horizontal position of the head (nose, or the ears) in the frame, same
+    /// scale as [`Signal::BodyX`]. Also moves when leaning.
+    HeadX,
     /// Upper-body sideways lean: shoulder center relative to hip center, in
     /// body units (+ = leaning to the person's right). Needs visible hips.
     Lean,
@@ -43,6 +55,9 @@ impl Signal {
             Self::KneesAngle => "Knee angle (avg both)".into(),
             Self::HandHeight(s) => format!("Hand height ({})", side(s)),
             Self::ArmOut(s) => format!("Arm out ({})", side(s)),
+            Self::ArmRaise(s) => format!("Arm raise ({})", side(s)),
+            Self::BodyX => "Body position X".into(),
+            Self::HeadX => "Head position X".into(),
             Self::Lean => "Lean sideways".into(),
         }
     }
@@ -50,8 +65,8 @@ impl Signal {
     /// Unit suffix for display.
     pub fn unit(self) -> &'static str {
         match self {
-            Self::Angle(..) | Self::KneesAngle => "°",
-            Self::ArmOut(_) => "",
+            Self::Angle(..) | Self::KneesAngle | Self::ArmRaise(_) => "°",
+            Self::ArmOut(_) | Self::BodyX | Self::HeadX => "",
             _ => " bu",
         }
     }
@@ -70,26 +85,21 @@ impl Signal {
                 // Image y grows downward.
                 Some((shoulder.y - wrist.y) / body_unit(pose)?)
             }
-            Self::ArmOut(side) => {
-                let (shoulder, elbow) = match side {
-                    Side::Left => (Joint::LeftShoulder, Joint::LeftElbow),
-                    Side::Right => (Joint::RightShoulder, Joint::RightElbow),
+            Self::ArmOut(side) => arm_direction(pose, side).map(|(out, _)| out),
+            Self::ArmRaise(side) => {
+                arm_direction(pose, side).map(|(_, up)| up.clamp(-1.0, 1.0).asin().to_degrees())
+            }
+            Self::BodyX => {
+                let (x, _) = midpoint(pose, Joint::LeftHip, Joint::RightHip)
+                    .or_else(|| midpoint(pose, Joint::LeftShoulder, Joint::RightShoulder))?;
+                frame_x(pose, x)
+            }
+            Self::HeadX => {
+                let x = match visible(pose, Joint::Nose) {
+                    Some(nose) => nose.x,
+                    None => midpoint(pose, Joint::LeftEar, Joint::RightEar)?.0,
                 };
-                let (shoulder, elbow) = (visible(pose, shoulder)?, visible(pose, elbow)?);
-                let (ax, ay) = (elbow.x - shoulder.x, elbow.y - shoulder.y);
-                let len = ax.hypot(ay);
-                if len < 1.0 {
-                    return None;
-                }
-                // Torso "down" direction; image-down if the hips aren't visible.
-                let (dx, dy) = torso_down(pose).unwrap_or((0.0, 1.0));
-                // Perpendicular pointing to image-right = the person's left side.
-                let (px, py) = (dy, -dx);
-                let sideways = (ax * px + ay * py) / len;
-                Some(match side {
-                    Side::Left => sideways,
-                    Side::Right => -sideways,
-                })
+                frame_x(pose, x)
             }
             Self::Lean => {
                 let shoulders = midpoint(pose, Joint::LeftShoulder, Joint::RightShoulder)?;
@@ -100,6 +110,58 @@ impl Signal {
             }
         }
     }
+}
+
+/// Unit direction of the arm in the torso's frame, as (outward, up).
+/// Uses shoulder → wrist (the whole arm, so a bent "hand up" pose with the
+/// elbow out doesn't count as "arm out"); falls back to shoulder → elbow when
+/// the wrist isn't tracked confidently.
+fn arm_direction(pose: &Pose, side: Side) -> Option<(f32, f32)> {
+    let (shoulder, elbow, wrist) = match side {
+        Side::Left => (Joint::LeftShoulder, Joint::LeftElbow, Joint::LeftWrist),
+        Side::Right => (Joint::RightShoulder, Joint::RightElbow, Joint::RightWrist),
+    };
+    let shoulder = visible(pose, shoulder)?;
+    let end = visible(pose, wrist).or_else(|| visible(pose, elbow))?;
+    let (ax, ay) = (end.x - shoulder.x, end.y - shoulder.y);
+    let len = ax.hypot(ay);
+    if len < 1.0 {
+        return None;
+    }
+    // Torso "down" direction; image-down if the hips aren't visible.
+    let (dx, dy) = torso_down(pose).unwrap_or((0.0, 1.0));
+    // Perpendicular pointing to image-right = the person's left side.
+    let (px, py) = (dy, -dx);
+    let sideways = (ax * px + ay * py) / len;
+    let outward = match side {
+        Side::Left => sideways,
+        Side::Right => -sideways,
+    };
+    let up = -(ax * dx + ay * dy) / len;
+    Some((outward, up))
+}
+
+/// Per-person calibration applied on top of the raw signals.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Calibration {
+    /// Raw [`Signal::BodyX`] of the player's home position ("Set center").
+    pub center_x: f32,
+}
+
+impl Calibration {
+    /// Calibrated value of `signal` from its raw `value`.
+    pub fn apply(self, signal: Signal, value: f32) -> f32 {
+        match signal {
+            Signal::BodyX | Signal::HeadX => value - self.center_x,
+            _ => value,
+        }
+    }
+}
+
+/// Image x → -1..1 across the frame, + = image left = the person's right.
+fn frame_x(pose: &Pose, x: f32) -> Option<f32> {
+    let half = pose.frame_width / 2.0;
+    (half > 0.0).then(|| (half - x) / half)
 }
 
 fn visible(pose: &Pose, j: Joint) -> Option<Keypoint> {
@@ -140,7 +202,10 @@ pub fn body_unit(pose: &Pose) -> Option<f32> {
     let unit = match midpoint(pose, Joint::LeftHip, Joint::RightHip) {
         Some(hips) => distance(shoulders, hips),
         None => {
-            let (l, r) = (pose.joint(Joint::LeftShoulder), pose.joint(Joint::RightShoulder));
+            let (l, r) = (
+                pose.joint(Joint::LeftShoulder),
+                pose.joint(Joint::RightShoulder),
+            );
             distance((l.x, l.y), (r.x, r.y)) * TORSO_PER_SHOULDER_WIDTH
         }
     };
@@ -156,9 +221,8 @@ pub mod tests {
     /// (body unit = 100 px). The person's left side is at larger x.
     pub fn standing() -> Pose {
         let mut keypoints = [Keypoint::default(); NUM_JOINTS];
-        let mut set = |j: Joint, x: f32, y: f32| {
-            keypoints[j as usize] = Keypoint { x, y, score: 0.9 }
-        };
+        let mut set =
+            |j: Joint, x: f32, y: f32| keypoints[j as usize] = Keypoint { x, y, score: 0.9 };
         set(Joint::LeftShoulder, 340.0, 100.0);
         set(Joint::RightShoulder, 260.0, 100.0);
         set(Joint::LeftElbow, 345.0, 150.0);
@@ -171,7 +235,10 @@ pub mod tests {
         set(Joint::RightKnee, 270.0, 300.0);
         set(Joint::LeftAnkle, 330.0, 400.0);
         set(Joint::RightAnkle, 270.0, 400.0);
-        Pose { keypoints }
+        Pose {
+            keypoints,
+            frame_width: 600.0,
+        }
     }
 
     fn approx(a: Option<f32>, b: f32) -> bool {
@@ -186,18 +253,27 @@ pub mod tests {
         assert!(approx(Signal::HandHeight(Side::Right).value(&p), 0.5));
     }
 
+    fn set(p: &mut Pose, j: Joint, x: f32, y: f32) {
+        p.keypoints[j as usize] = Keypoint { x, y, score: 0.9 };
+    }
+
     #[test]
     fn arm_out_is_one_when_horizontal_on_both_sides() {
         let mut p = standing();
-        // Hanging arms: ~0 (elbows slightly outside the shoulders in `standing`).
+        // Hanging arms: ~0 (wrists slightly outside the shoulders in `standing`).
         assert!(Signal::ArmOut(Side::Left).value(&p).unwrap().abs() < 0.15);
-        // Upper arms horizontal, pointing away from the body.
-        p.keypoints[Joint::LeftElbow as usize] = Keypoint { x: 400.0, y: 100.0, score: 0.9 };
-        p.keypoints[Joint::RightElbow as usize] = Keypoint { x: 200.0, y: 100.0, score: 0.9 };
+        assert!(approx(
+            Signal::ArmRaise(Side::Left).value(&p).map(|a| a.round()),
+            -87.0
+        ));
+        // Arms straight out, pointing away from the body.
+        set(&mut p, Joint::LeftWrist, 460.0, 100.0);
+        set(&mut p, Joint::RightWrist, 140.0, 100.0);
         assert!(approx(Signal::ArmOut(Side::Left).value(&p), 1.0));
         assert!(approx(Signal::ArmOut(Side::Right).value(&p), 1.0));
+        assert!(approx(Signal::ArmRaise(Side::Right).value(&p), 0.0));
         // Pointing across the body: negative.
-        p.keypoints[Joint::RightElbow as usize].x = 320.0;
+        set(&mut p, Joint::RightWrist, 380.0, 100.0);
         assert!(approx(Signal::ArmOut(Side::Right).value(&p), -1.0));
     }
 
@@ -205,11 +281,33 @@ pub mod tests {
     fn arm_out_ignores_foreshortening_from_body_rotation() {
         let mut p = standing();
         // A horizontal arm that looks only half as long (body turned).
-        p.keypoints[Joint::LeftElbow as usize] = Keypoint { x: 370.0, y: 100.0, score: 0.9 };
+        set(&mut p, Joint::LeftWrist, 400.0, 100.0);
         assert!(approx(Signal::ArmOut(Side::Left).value(&p), 1.0));
         // Raised straight up: ~0, so it can't be confused with "arm out".
-        p.keypoints[Joint::LeftElbow as usize] = Keypoint { x: 340.0, y: 40.0, score: 0.9 };
+        set(&mut p, Joint::LeftWrist, 340.0, -20.0);
         assert!(approx(Signal::ArmOut(Side::Left).value(&p), 0.0));
+        assert!(approx(Signal::ArmRaise(Side::Left).value(&p), 90.0));
+    }
+
+    #[test]
+    fn bent_hand_up_with_elbow_out_is_raise_not_out() {
+        let mut p = standing();
+        // Upper arm horizontal, forearm vertical: the classic "raise hand".
+        set(&mut p, Joint::LeftElbow, 400.0, 100.0);
+        set(&mut p, Joint::LeftWrist, 400.0, 20.0);
+        let out = Signal::ArmOut(Side::Left).value(&p).unwrap();
+        let raise = Signal::ArmRaise(Side::Left).value(&p).unwrap();
+        assert!(out < 0.75 && raise > 45.0, "out {out}, raise {raise}");
+        // Wrist lost: falls back to the elbow direction.
+        p.keypoints[Joint::LeftWrist as usize].score = 0.0;
+        assert!(approx(Signal::ArmOut(Side::Left).value(&p), 1.0));
+    }
+
+    #[test]
+    fn calibration_shifts_only_positions() {
+        let cal = Calibration { center_x: 0.3 };
+        assert!((cal.apply(Signal::BodyX, 0.5) - 0.2).abs() < 1e-6);
+        assert_eq!(cal.apply(Signal::Lean, 0.5), 0.5);
     }
 
     #[test]
@@ -221,6 +319,28 @@ pub mod tests {
             p.keypoints[j as usize].x -= 30.0;
         }
         assert!(Signal::Lean.value(&p).unwrap() > 0.2);
+    }
+
+    #[test]
+    fn position_is_centered_and_positive_toward_the_persons_right() {
+        let mut p = standing();
+        // `standing` is centered in a 600 px frame; no head joints set.
+        assert!(approx(Signal::BodyX.value(&p), 0.0));
+        assert_eq!(Signal::HeadX.value(&p), None);
+        // Step 150 px toward image left = the person's right.
+        for kp in &mut p.keypoints {
+            kp.x -= 150.0;
+        }
+        assert!(approx(Signal::BodyX.value(&p), 0.5));
+        // Hips hidden: falls back to the shoulders.
+        p.keypoints[Joint::LeftHip as usize].score = 0.0;
+        assert!(approx(Signal::BodyX.value(&p), 0.5));
+        p.keypoints[Joint::Nose as usize] = Keypoint {
+            x: 0.0,
+            y: 50.0,
+            score: 0.9,
+        };
+        assert!(approx(Signal::HeadX.value(&p), 1.0));
     }
 
     #[test]
