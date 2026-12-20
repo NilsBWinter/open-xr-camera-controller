@@ -39,6 +39,28 @@ pub enum Signal {
     /// Horizontal position of the head (nose, or the ears) in the frame, same
     /// scale as [`Signal::BodyX`]. Also moves when leaning.
     HeadX,
+    /// Jump: how far both feet are above the learned floor, in body units
+    /// (~0 standing, > 0.2 in a jump). Needs history, so only the [`Mapper`]
+    /// can evaluate it; [`Signal::value`] returns `None`. Needs visible ankles.
+    ///
+    /// [`Mapper`]: crate::mapping::Mapper
+    Jump,
+    /// Squat: hip height over knee height, both measured up from the ankle
+    /// (~2 standing, ~1 deep squat). The straighter leg counts, so bending
+    /// one leg (a step) isn't a squat. Works from the front, where the knees
+    /// bend toward the camera and the 2D knee angle barely changes. Needs
+    /// visible hips, knees and ankles.
+    Squat,
+    /// Shoulder height above the ankles, in shoulder widths (~3.5–4
+    /// standing, lower when squatting). Uses the joints that stay visible in
+    /// a deep squat seen from the front (hips and knees get lost there).
+    /// Turning sideways narrows the shoulders and raises the value, so it can
+    /// miss a squat but not invent one. [`Signal::value`] measures from the
+    /// current ankles; the [`Mapper`] uses the remembered floor instead,
+    /// because the ankles get lost in a deep squat too.
+    ///
+    /// [`Mapper`]: crate::mapping::Mapper
+    ShoulderHeight,
     /// Upper-body sideways lean: shoulder center relative to hip center, in
     /// body units (+ = leaning to the person's right). Needs visible hips.
     Lean,
@@ -58,6 +80,9 @@ impl Signal {
             Self::ArmRaise(s) => format!("Arm raise ({})", side(s)),
             Self::BodyX => "Body position X".into(),
             Self::HeadX => "Head position X".into(),
+            Self::Jump => "Jump (feet off floor)".into(),
+            Self::Squat => "Squat (hip/knee height)".into(),
+            Self::ShoulderHeight => "Shoulder height".into(),
             Self::Lean => "Lean sideways".into(),
         }
     }
@@ -66,7 +91,8 @@ impl Signal {
     pub fn unit(self) -> &'static str {
         match self {
             Self::Angle(..) | Self::KneesAngle | Self::ArmRaise(_) => "°",
-            Self::ArmOut(_) | Self::BodyX | Self::HeadX => "",
+            Self::ArmOut(_) | Self::BodyX | Self::HeadX | Self::Squat => "",
+            Self::ShoulderHeight => " sw",
             _ => " bu",
         }
     }
@@ -100,6 +126,30 @@ impl Signal {
                     None => midpoint(pose, Joint::LeftEar, Joint::RightEar)?.0,
                 };
                 frame_x(pose, x)
+            }
+            Self::Jump => None, // stateful: see `motion::FloorTracker`
+            Self::ShoulderHeight => {
+                let (l, r) = (
+                    visible(pose, Joint::LeftShoulder)?,
+                    visible(pose, Joint::RightShoulder)?,
+                );
+                let width = (l.x - r.x).hypot(l.y - r.y);
+                let ankles = midpoint(pose, Joint::LeftAnkle, Joint::RightAnkle)?;
+                (width > 1.0).then(|| (ankles.1 - (l.y + r.y) / 2.0) / width)
+            }
+            Self::Squat => {
+                let fold = |hip, knee, ankle| {
+                    let (h, k, a) = (
+                        visible(pose, hip)?,
+                        visible(pose, knee)?,
+                        visible(pose, ankle)?,
+                    );
+                    let knee_height = a.y - k.y;
+                    (knee_height > 1.0).then(|| (a.y - h.y) / knee_height)
+                };
+                let l = fold(Joint::LeftHip, Joint::LeftKnee, Joint::LeftAnkle)?;
+                let r = fold(Joint::RightHip, Joint::RightKnee, Joint::RightAnkle)?;
+                Some(l.max(r))
             }
             Self::Lean => {
                 let shoulders = midpoint(pose, Joint::LeftShoulder, Joint::RightShoulder)?;
@@ -164,7 +214,7 @@ fn frame_x(pose: &Pose, x: f32) -> Option<f32> {
     (half > 0.0).then(|| (half - x) / half)
 }
 
-fn visible(pose: &Pose, j: Joint) -> Option<Keypoint> {
+pub(crate) fn visible(pose: &Pose, j: Joint) -> Option<Keypoint> {
     let k = pose.joint(j);
     (k.score >= MIN_SCORE).then_some(k)
 }
@@ -341,6 +391,32 @@ pub mod tests {
             score: 0.9,
         };
         assert!(approx(Signal::HeadX.value(&p), 1.0));
+    }
+
+    #[test]
+    fn shoulder_height_is_in_shoulder_widths() {
+        let mut p = standing(); // shoulders 80 px wide, 300 px above the ankles
+        assert!(approx(Signal::ShoulderHeight.value(&p), 3.75));
+        for j in [Joint::LeftShoulder, Joint::RightShoulder] {
+            p.keypoints[j as usize].y += 120.0; // squat
+        }
+        assert!(approx(Signal::ShoulderHeight.value(&p), 2.25));
+    }
+
+    #[test]
+    fn squat_compares_hip_to_knee_height() {
+        let mut p = standing(); // hips 200, knees 100 above the ankles
+        assert!(approx(Signal::Squat.value(&p), 2.0));
+        // Deep squat seen from the front: hips drop to near knee height.
+        for j in [Joint::LeftHip, Joint::RightHip] {
+            p.keypoints[j as usize].y = 290.0;
+        }
+        assert!(approx(Signal::Squat.value(&p), 1.1));
+        // One leg bent (a step): the straight leg still reads standing.
+        let mut p = standing();
+        p.keypoints[Joint::LeftKnee as usize].y = 260.0;
+        p.keypoints[Joint::LeftAnkle as usize].y = 330.0;
+        assert!(Signal::Squat.value(&p).unwrap() >= 2.0);
     }
 
     #[test]

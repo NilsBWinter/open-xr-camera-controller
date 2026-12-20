@@ -2,6 +2,7 @@ mod angles;
 mod camera;
 mod gamepad;
 mod mapping;
+mod motion;
 mod pose;
 mod signals;
 mod smoothing;
@@ -363,6 +364,11 @@ impl App {
                     fixed_width(ui, 44.0, |ui| ui.strong(b.target.label()));
                     let rule = match b.kind {
                         ControlKind::Button { on, off } => format!("on {on} · off {off}"),
+                        ControlKind::Axis {
+                            from, to, recenter, ..
+                        } if recenter > 0.0 => {
+                            format!("{from} → {to} · ↺ {recenter} s")
+                        }
                         ControlKind::Axis { from, to, .. } => format!("{from} → {to}"),
                     };
                     fixed_width(ui, 128.0, |ui| {

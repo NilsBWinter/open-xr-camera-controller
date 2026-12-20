@@ -11,11 +11,20 @@
 //! low-confidence frame) hold the last output to avoid flicker.
 
 use crate::angles::Side;
+use crate::motion::FloorTracker;
 use crate::pose::Pose;
 use crate::signals::{Calibration, Signal};
 
 /// How long a control keeps its last output while its signal is missing.
 pub const DROPOUT_GRACE: f32 = 0.25;
+/// While a jump is detected and this long after it (s), all other controls
+/// are released: a jump swings the arms and landing is a short squat, which
+/// would otherwise fire other buttons (user request, live log 2026-12-20).
+pub const JUMP_LOCK: f32 = 0.4;
+/// While a step is detected (body position axis active) and this long after
+/// it (s), lean is muted: stepping sideways tilts the upper body, which fired
+/// the lean stick on every step (live log 2026-12-20; 0.3 s was too short).
+pub const STEP_LOCK: f32 = 0.8;
 
 /// Controls of a virtual Xbox-style gamepad.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,11 +88,17 @@ pub enum ControlKind {
     /// allowed and inverts the direction). Bipolar axes output -1..1 (center
     /// at the middle of the range), others 0..1. Output magnitudes below
     /// `deadzone` become 0.
+    ///
+    /// `recenter` (seconds, 0 = off) makes the axis react to *changes*: the
+    /// neutral point follows the signal with this time constant, so a step
+    /// deflects the axis briefly and it then returns to center while the
+    /// person stays put. The range is then relative to that moving neutral.
     Axis {
         from: f32,
         to: f32,
         bipolar: bool,
         deadzone: f32,
+        recenter: f32,
     },
 }
 
@@ -115,7 +130,7 @@ pub fn default_bindings() -> Vec<Binding> {
                 on: 60.0,
                 off: 45.0,
             },
-            target: Target::A,
+            target: Target::Y,
         },
         Binding {
             signal: Signal::ArmRaise(Side::Left),
@@ -135,21 +150,35 @@ pub fn default_bindings() -> Vec<Binding> {
             kind: Button { on: 0.9, off: 0.75 },
             target: Target::LeftBumper,
         },
+        // Jump on A, the usual jump button. Both feet must leave the floor.
         Binding {
-            signal: Signal::KneesAngle,
+            signal: Signal::Jump,
+            // Shoulder rise in body units while both feet are off the floor.
+            // Provisional, to be checked against logged jumps.
             kind: Button {
-                on: 130.0,
-                off: 150.0,
+                on: 0.25,
+                off: 0.12,
             },
+            target: Target::A,
+        },
+        // Squat = shoulders drop toward the feet. From the front, the 2D knee
+        // angle barely changes and hips/knees get lost in a deep squat
+        // (live tests 2026-12-20). Measured: standing 3.3–3.6, half squat
+        // ≤ 3.0, deep squat 2.1–2.4.
+        Binding {
+            signal: Signal::ShoulderHeight,
+            kind: Button { on: 3.1, off: 3.25 },
             target: Target::X,
         },
         Binding {
             signal: Signal::BodyX,
             kind: Axis {
-                from: -0.4,
-                to: 0.4,
+                from: -0.2,
+                to: 0.2,
                 bipolar: true,
-                deadzone: 0.35,
+                deadzone: 0.25,
+                // A step pushes the stick for ~1 s; standing still = neutral.
+                recenter: 0.8,
             },
             target: Target::LeftStickX,
         },
@@ -160,6 +189,7 @@ pub fn default_bindings() -> Vec<Binding> {
                 to: 0.25,
                 bipolar: true,
                 deadzone: 0.2,
+                recenter: 0.0,
             },
             target: Target::RightStickX,
         },
@@ -174,35 +204,62 @@ pub struct Mapper {
     states: Vec<ControlState>,
     /// Seconds each binding's signal has been missing.
     missing_for: Vec<f32>,
+    /// Moving neutral point of each recentering axis.
+    neutral: Vec<Option<f32>>,
+    floor: FloorTracker,
+    /// Remaining jump-lock time (s), see [`JUMP_LOCK`].
+    jump_lock: f32,
+    /// Remaining step-lock time (s), see [`STEP_LOCK`].
+    step_lock: f32,
 }
 
 impl Mapper {
     pub fn new(bindings: Vec<Binding>) -> Self {
         let states = vec![ControlState::default(); bindings.len()];
         let missing_for = vec![0.0; bindings.len()];
+        let neutral = vec![None; bindings.len()];
         Self {
             bindings,
             states,
             missing_for,
+            neutral,
+            floor: FloorTracker::default(),
+            jump_lock: 0.0,
+            step_lock: 0.0,
         }
+    }
+
+    /// The floor/jump tracker, for debug logging.
+    pub fn floor(&self) -> &FloorTracker {
+        &self.floor
     }
 
     /// Updates all controls from `pose` (`None` = nobody detected). `dt` is
     /// the time since the previous update in seconds.
     pub fn update(&mut self, pose: Option<&Pose>, dt: f32, cal: Calibration) -> &[ControlState] {
+        self.floor.update(pose, dt);
+        let floor = &self.floor;
         let iter = self
             .bindings
             .iter()
             .zip(&mut self.states)
-            .zip(&mut self.missing_for);
-        for ((binding, state), missing_for) in iter {
+            .zip(&mut self.missing_for)
+            .zip(&mut self.neutral);
+        for (((binding, state), missing_for), neutral) in iter {
             let signal = pose
-                .and_then(|p| binding.signal.value(p))
+                .and_then(|p| match binding.signal {
+                    Signal::Jump => floor.jump(p),
+                    Signal::ShoulderHeight => floor.shoulder_height(p),
+                    s => s.value(p),
+                })
                 .map(|v| cal.apply(binding.signal, v));
             if signal.is_some() {
                 *missing_for = 0.0;
             } else {
                 *missing_for += dt;
+                if *missing_for > DROPOUT_GRACE {
+                    *neutral = None; // re-learn where the person is
+                }
             }
             let output = match signal {
                 // Brief dropout: hold the last output.
@@ -225,10 +282,56 @@ impl Mapper {
                         to,
                         bipolar,
                         deadzone,
-                    } => axis(v, from, to, bipolar, deadzone),
+                        recenter,
+                    } => {
+                        let v = if recenter > 0.0 {
+                            let n = neutral.get_or_insert(v);
+                            *n += (v - *n) * (1.0 - (-dt / recenter).exp());
+                            v - *n
+                        } else {
+                            v
+                        };
+                        axis(v, from, to, bipolar, deadzone)
+                    }
                 },
             };
             *state = ControlState { signal, output };
+        }
+
+        let jumping = self
+            .bindings
+            .iter()
+            .zip(&self.states)
+            .any(|(b, s)| b.signal == Signal::Jump && s.output > 0.5);
+        self.jump_lock = if jumping {
+            JUMP_LOCK
+        } else {
+            (self.jump_lock - dt).max(0.0)
+        };
+        if self.jump_lock > 0.0 {
+            for (b, s) in self.bindings.iter().zip(&mut self.states) {
+                if b.signal != Signal::Jump {
+                    s.output = 0.0;
+                }
+            }
+        }
+
+        let stepping = self
+            .bindings
+            .iter()
+            .zip(&self.states)
+            .any(|(b, s)| b.signal == Signal::BodyX && s.output != 0.0);
+        self.step_lock = if stepping {
+            STEP_LOCK
+        } else {
+            (self.step_lock - dt).max(0.0)
+        };
+        if self.step_lock > 0.0 {
+            for (b, s) in self.bindings.iter().zip(&mut self.states) {
+                if b.signal == Signal::Lean {
+                    s.output = 0.0;
+                }
+            }
         }
         &self.states
     }
@@ -319,6 +422,86 @@ mod tests {
             .map(|_| m.update(None, DT, Calibration::default())[0].output)
             .last();
         assert_eq!(last, Some(0.0));
+    }
+
+    #[test]
+    fn recentering_axis_pulses_on_a_step_then_returns() {
+        let mut m = Mapper::new(vec![Binding {
+            signal: Signal::BodyX,
+            kind: ControlKind::Axis {
+                from: -0.3,
+                to: 0.3,
+                bipolar: true,
+                deadzone: 0.0,
+                recenter: 0.8,
+            },
+            target: Target::LeftStickX,
+        }]);
+        let cal = Calibration::default();
+        let mut p = standing(); // centered, 600 px frame
+        let mut run = |p: &Pose, secs: f32| {
+            let mut out = 0.0;
+            for _ in 0..(secs / DT) as usize {
+                out = m.update(Some(p), DT, cal)[0].output;
+            }
+            out
+        };
+        // Off-center from the start: learned as neutral, no push.
+        for kp in &mut p.keypoints {
+            kp.x -= 60.0; // BodyX +0.2
+        }
+        assert_eq!(run(&p, 0.5), 0.0);
+        // Step further to the person's right (+0.2): pushes right at once...
+        for kp in &mut p.keypoints {
+            kp.x -= 60.0;
+        }
+        let first = run(&p, DT);
+        assert!(first > 0.5, "first {first}");
+        // ...and returns to center while standing there.
+        let later = run(&p, 3.0);
+        assert!(later.abs() < 0.05, "later {later}");
+    }
+
+    #[test]
+    fn jump_releases_other_controls_until_after_landing() {
+        let mut m = Mapper::new(vec![
+            Binding {
+                signal: Signal::Jump,
+                kind: ControlKind::Button {
+                    on: 0.13,
+                    off: 0.07,
+                },
+                target: Target::A,
+            },
+            Binding {
+                signal: Signal::HandHeight(Side::Right),
+                kind: ControlKind::Button { on: 0.4, off: 0.25 },
+                target: Target::Y,
+            },
+        ]);
+        let cal = Calibration::default();
+        // Hand raised and held the whole time.
+        let mut p = with_hand_height(1.0);
+        for _ in 0..30 {
+            m.update(Some(&p), DT, cal);
+        }
+        assert_eq!(m.update(Some(&p), DT, cal)[1].output, 1.0);
+        // Jump: whole body 30 px up.
+        for kp in &mut p.keypoints {
+            kp.y -= 30.0;
+        }
+        let out = m.update(Some(&p), DT, cal).to_vec();
+        assert_eq!((out[0].output, out[1].output), (1.0, 0.0));
+        // Landed: still locked right after landing...
+        for kp in &mut p.keypoints {
+            kp.y += 30.0;
+        }
+        assert_eq!(m.update(Some(&p), DT, cal)[1].output, 0.0);
+        // ...and a held gesture comes back after the lock.
+        for _ in 0..(JUMP_LOCK / DT) as usize + 2 {
+            m.update(Some(&p), DT, cal);
+        }
+        assert_eq!(m.update(Some(&p), DT, cal)[1].output, 1.0);
     }
 
     #[test]
