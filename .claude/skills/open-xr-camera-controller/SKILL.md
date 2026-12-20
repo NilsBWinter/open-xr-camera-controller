@@ -65,7 +65,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 | 2 | Pose estimation: MoveNet Lightning (ONNX via `ort`) + skeleton overlay in the UI | done: v0.2.0 (PR #1) |
 | 2a | Performance pass for low-end hardware: ORT threads/spinning, bench tool | done: v0.2.1 (PR #2) |
 | 2b | Hand state: open vs. closed per hand (no fine finger tracking needed). Idea: crop around MoveNet wrists → small hand-landmark model (e.g. MediaPipe 21-point) → classify from finger geometry | planned (user requirement) |
-| 3.1+3.2 | One Euro keypoint smoothing (tunable in UI) + 2D joint angles (shoulder, elbow, hip, knee × L/R) in side panel and on image (v0.3.0, `feature/joint-angles`) | built, awaiting user test |
+| 3.1+3.2 | One Euro keypoint smoothing (tunable in UI) + 2D joint angles (shoulder, elbow, hip, knee × L/R) in side panel and on image (v0.3.0, PR #3) | user-tested 2026-12-20: angles look right; default smoothing OK |
 | 3.3 | First gestures/exercise states from angles + positions (arm raised, squat, …) with hysteresis; per-person calibratable thresholds | next |
 | 3.4 | Exercise metrics: repetition counting, range of motion (min/max angle) per exercise | planned |
 | 4 | Virtual gamepad via Linux uinput (`evdev` crate), Xbox-style buttons + sticks | planned |
