@@ -80,6 +80,25 @@ impl Pose {
     }
 }
 
+/// Runtime tuning for the model. Defaults target low-end CPUs.
+#[derive(Clone, Copy, Debug)]
+pub struct PoseConfig {
+    /// Threads ONNX Runtime may use inside one inference.
+    pub threads: usize,
+    /// Whether idle worker threads busy-wait for work. Lowers latency a tiny bit
+    /// but burns CPU between frames, which is bad on small machines.
+    pub spinning: bool,
+}
+
+impl Default for PoseConfig {
+    fn default() -> Self {
+        Self {
+            threads: 2,
+            spinning: false,
+        }
+    }
+}
+
 pub struct PoseEstimator {
     session: Session,
     _env: Environment,
@@ -87,7 +106,7 @@ pub struct PoseEstimator {
 }
 
 impl PoseEstimator {
-    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+    pub fn load(path: impl AsRef<Path>, config: PoseConfig) -> Result<Self> {
         let path = path.as_ref();
         ensure!(
             path.exists(),
@@ -95,7 +114,17 @@ impl PoseEstimator {
             path.display()
         );
         let env = ort::init().with_name("open-xr-camera-controller").build()?;
+        // Builder errors carry the (non-Send) builder; keep just the message.
+        let opt = |e: ort::Error<_>| anyhow::anyhow!("{e}");
         let session = Session::builder(&env)?
+            .with_intra_threads(config.threads)
+            .map_err(opt)?
+            .with_inter_threads(1)
+            .map_err(opt)?
+            .with_intra_op_spinning(config.spinning)
+            .map_err(opt)?
+            .with_inter_op_spinning(false)
+            .map_err(opt)?
             .commit_from_file(path)
             .with_context(|| format!("loading {}", path.display()))?;
         Ok(Self {

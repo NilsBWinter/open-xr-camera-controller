@@ -12,7 +12,7 @@ use std::{
 
 use anyhow::Result;
 
-use crate::pose::{MODEL_PATH, Pose, PoseEstimator};
+use crate::pose::{MODEL_PATH, Pose, PoseConfig, PoseEstimator};
 use nokhwa::{
     Camera, query,
     pixel_format::RgbFormat,
@@ -123,7 +123,7 @@ fn capture_loop(
     let format = RequestedFormat::new::<RgbFormat>(RequestedFormatType::Closest(wanted));
     let mut camera = Camera::new(index, format)?;
 
-    let mut estimator = match PoseEstimator::load(MODEL_PATH) {
+    let mut estimator = match PoseEstimator::load(MODEL_PATH, PoseConfig::default()) {
         Ok(e) => Some(e),
         Err(e) => {
             shared.lock().unwrap().pose_error = Some(format!("Pose model: {e:#}"));
