@@ -1,4 +1,5 @@
 //! Webcam access: listing devices and capturing frames on a background thread.
+//! The same thread runs pose estimation on every frame.
 
 use std::{
     sync::{
@@ -10,6 +11,8 @@ use std::{
 };
 
 use anyhow::Result;
+
+use crate::pose::{MODEL_PATH, Pose, PoseEstimator};
 use nokhwa::{
     Camera, query,
     pixel_format::RgbFormat,
@@ -44,11 +47,12 @@ pub fn list_cameras() -> Result<Vec<CameraDevice>> {
     Ok(devices)
 }
 
-/// One decoded RGB frame.
+/// One decoded RGB frame, plus the pose detected in it (if the model is loaded).
 pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub rgb: Vec<u8>,
+    pub pose: Option<Pose>,
 }
 
 /// State shared between the capture thread and the UI.
@@ -59,6 +63,10 @@ pub struct Shared {
     /// Human-readable status, e.g. the negotiated format or an error.
     pub status: String,
     pub fps: f32,
+    /// Time the pose model took on the last frame.
+    pub inference_ms: f32,
+    /// Why pose estimation is unavailable, if it is.
+    pub pose_error: Option<String>,
 }
 
 /// Runs a capture loop on its own thread until dropped.
@@ -114,6 +122,14 @@ fn capture_loop(
     let wanted = CameraFormat::new(Resolution::new(640, 480), FrameFormat::MJPEG, 30);
     let format = RequestedFormat::new::<RgbFormat>(RequestedFormatType::Closest(wanted));
     let mut camera = Camera::new(index, format)?;
+
+    let mut estimator = match PoseEstimator::load(MODEL_PATH) {
+        Ok(e) => Some(e),
+        Err(e) => {
+            shared.lock().unwrap().pose_error = Some(format!("Pose model: {e:#}"));
+            None
+        }
+    };
     camera.open_stream()?;
 
     let fmt = camera.camera_format();
@@ -130,13 +146,32 @@ fn capture_loop(
     let mut window = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         let image = camera.frame()?.decode_image::<RgbFormat>()?;
+        let (width, height) = image.dimensions();
         count += 1;
 
+        let started = Instant::now();
+        let pose = estimator
+            .as_mut()
+            .map(|e| e.estimate(width, height, image.as_raw()));
+        let inference_ms = started.elapsed().as_secs_f32() * 1000.0;
+
         let mut s = shared.lock().unwrap();
+        let pose = match pose {
+            Some(Ok(p)) => {
+                s.inference_ms = inference_ms;
+                Some(p)
+            }
+            Some(Err(e)) => {
+                s.pose_error = Some(format!("Pose estimation: {e:#}"));
+                None
+            }
+            None => None,
+        };
         s.latest = Some(Frame {
-            width: image.width(),
-            height: image.height(),
+            width,
+            height,
             rgb: image.into_raw(),
+            pose,
         });
         let elapsed = window.elapsed().as_secs_f32();
         if elapsed >= 1.0 {
