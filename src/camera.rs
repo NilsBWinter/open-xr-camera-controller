@@ -16,8 +16,8 @@ use anyhow::Result;
 use crate::{
     gamepad::{GamepadState, VirtualGamepad},
     mapping::{Binding, ControlState, Mapper},
-    pose::{MODEL_PATH, Pose, PoseConfig, PoseEstimator},
-    signals::Calibration,
+    pose::{Joint, MODEL_PATH, Pose, PoseConfig, PoseEstimator},
+    signals::{Calibration, Signal},
     smoothing::{PoseSmoother, SmoothingConfig},
 };
 use nokhwa::{
@@ -175,6 +175,7 @@ fn capture_loop(
     // removed) when it is disabled or this loop ends.
     let mut gamepad: Option<VirtualGamepad> = None;
     let mut gamepad_enabled = false;
+    let mut signal_log = SignalLog::from_env();
 
     let mut count = 0u32;
     let mut window = Instant::now();
@@ -208,6 +209,9 @@ fn capture_loop(
             .as_ref()
             .map(|p| smoother.smooth(p, dt, height as f32, s.smoothing));
         let controls = mapper.update(pose.as_ref(), dt, s.calibration).to_vec();
+        if let Some(log) = &mut signal_log {
+            log.write(pose.as_ref(), &mapper.bindings, &controls);
+        }
 
         if s.gamepad_enabled != gamepad_enabled {
             gamepad_enabled = s.gamepad_enabled;
@@ -249,4 +253,72 @@ fn capture_loop(
     }
     camera.stop_stream()?;
     Ok(())
+}
+
+/// Debug: per-frame CSV of signal values and joint confidences, enabled with
+/// env `OXR_SIGNAL_LOG=<file>`. Used to set thresholds from real movement data.
+struct SignalLog {
+    out: std::io::BufWriter<std::fs::File>,
+    start: Instant,
+    header_written: bool,
+}
+
+impl SignalLog {
+    /// Signals logged besides the bound ones.
+    const EXTRA: [Signal; 3] = [Signal::Squat, Signal::ShoulderHeight, Signal::KneesAngle];
+    /// Joints whose confidence is logged.
+    const JOINTS: [Joint; 8] = [
+        Joint::LeftShoulder,
+        Joint::RightShoulder,
+        Joint::LeftHip,
+        Joint::RightHip,
+        Joint::LeftKnee,
+        Joint::RightKnee,
+        Joint::LeftAnkle,
+        Joint::RightAnkle,
+    ];
+
+    fn from_env() -> Option<Self> {
+        let path = std::env::var_os("OXR_SIGNAL_LOG")?;
+        let file = std::fs::File::create(&path)
+            .inspect_err(|e| eprintln!("signal log {}: {e}", path.display()))
+            .ok()?;
+        Some(Self {
+            out: std::io::BufWriter::new(file),
+            start: Instant::now(),
+            header_written: false,
+        })
+    }
+
+    fn write(&mut self, pose: Option<&Pose>, bindings: &[Binding], controls: &[ControlState]) {
+        use std::io::Write;
+        let fmt = |v: Option<f32>| v.map_or(String::new(), |v| format!("{v:.3}"));
+        if !self.header_written {
+            self.header_written = true;
+            let mut header = vec!["t".to_string()];
+            header.extend(
+                bindings
+                    .iter()
+                    .map(|b| format!("{} [{}]", b.signal.name(), b.target.label())),
+            );
+            header.extend(bindings.iter().map(|b| format!("out {}", b.target.label())));
+            header.extend(Self::EXTRA.iter().map(|s| s.name()));
+            header.extend(Self::JOINTS.iter().map(|j| format!("score {j:?}")));
+            let _ = writeln!(self.out, "{}", header.join(","));
+        }
+        let mut row = vec![format!("{:.3}", self.start.elapsed().as_secs_f32())];
+        row.extend(controls.iter().map(|c| fmt(c.signal)));
+        row.extend(controls.iter().map(|c| format!("{:.2}", c.output)));
+        row.extend(
+            Self::EXTRA
+                .iter()
+                .map(|s| fmt(pose.and_then(|p| s.value(p)))),
+        );
+        row.extend(
+            Self::JOINTS
+                .iter()
+                .map(|&j| fmt(pose.map(|p| p.joint(j).score))),
+        );
+        let _ = writeln!(self.out, "{}", row.join(","));
+    }
 }
