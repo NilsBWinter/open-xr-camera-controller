@@ -144,7 +144,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   off the floor. `jump()` = shoulder rise above rest in body units, only while both feet rise > 0.07
   (`feet_rise()`). `shoulder_height()` = shoulders above the remembered floor in shoulder widths (glitch guard:
   width ≥ 0.3 body units). `Signal::Jump` and the mapper's `ShoulderHeight` come from here.
-- Default mapping (`default_bindings()`): right arm raised (ArmRaise on 60° / off 45°) → **Y**, left → B;
+- Default mapping (`default_bindings()`): right arm raised (ArmRaise on 60° / off 45°, hold 0.2 s) → **Y**, left → B;
   right/left arm out sideways (ArmOut on 0.9 / off 0.75) → RB/LB; **jump (shoulder rise on 0.25 / off 0.12) → A**;
   **squat (ShoulderHeight on 3.1 / off 3.25 shoulder widths) → X**; step sideways (BodyX −0.2..0.2, dead zone 0.25,
   recenter 0.8 s) → left stick X; lean (−0.25..0.25, dead zone 0.2) → right stick X; **hand closed → RT (right) / LT
@@ -153,7 +153,11 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   **arms crossed (`ArmsCrossed` = horizontal wrist gap in body units, on < 0.3 / off > 0.45, hold 1 s) → Back
   (`Target::Select`, BTN_SELECT, labeled "Back")**. Buttons have a
   `hold` time (`ControlKind::Button { on, off, hold }`, `Mapper::active_for` tracks how long the condition is true;
-  output only after `hold`; a dropout past the grace restarts the hold). Y and B still fire while both arms go up.
+  output only after `hold`; a dropout past the grace restarts the hold). **Combined gestures mute their parts**
+  (`Signal::parts()`: BothArmsRaised = ArmRaise L+R; `Mapper::muted`): while Start's condition is true, Y/B output 0,
+  and each stays muted until its own condition ends, so lowering the arms one by one doesn't press Y/B. Y/B hold 0.2 s
+  (`ARM_RAISE_HOLD`) catches the ~0.13 s between the two arms when raised together; a slow second arm can still flash
+  Y/B briefly (live test: 0.3 s once). User: 0.2 s feels fine, keep it (2026-12-21).
   Raise and out are **geometrically exclusive**: above 45° elevation ArmOut ≤ cos 45° = 0.71, below its 0.75 off-threshold.
 - `src/gamepad.rs`: `VirtualGamepad` = uinput device "Open XR Camera Controller" with **Xbox 360 USB ids
   (045e:028e)** so games/SDL/Steam know the layout. Keys BTN_SOUTH/EAST/NORTH/WEST (A/B/X/Y), TL/TR, START/SELECT
@@ -375,6 +379,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - 2026-12-20: Jump → A (standard jump button), right arm raise moved to Y. User wanted jump + step pulses.
 - 2026-12-20: Squat via shoulder height above the remembered floor; jump via shoulder rise gated by feet; jump
   lock (user idea) and step lock. All thresholds from logged user data (`OXR_SIGNAL_LOG`).
+- 2026-12-21: v0.11.0: Start mutes Y/B (parts of a combined gesture) + Y/B hold 0.2 s (user choice over no delay).
 - 2026-12-21: v0.10.0: Camera default: remember the last working camera by name + fall back at start (user choice).
 - 2026-12-21: v0.9.0: Back = arms crossed at the chest, held 1 s (user-chosen gesture); wrist gap, not wrist swap.
 - 2026-12-20: v0.8.0: Start = both arms raised and held 1 s (user-chosen gesture); generic button hold time.

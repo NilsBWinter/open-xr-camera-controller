@@ -121,6 +121,11 @@ pub struct ControlState {
     pub output: f32,
 }
 
+/// Hold time of Y/B (one arm raised). Raising both arms for Start, the
+/// first arm is up ~0.13 s before the second (log 2026-12-20); the hold keeps
+/// Y/B from flashing then. It also filters brief arm-raise glitches.
+const ARM_RAISE_HOLD: f32 = 0.2;
+
 /// The default mapping. Values are first guesses, to be tuned/calibrated.
 pub fn default_bindings() -> Vec<Binding> {
     use ControlKind::*;
@@ -132,7 +137,7 @@ pub fn default_bindings() -> Vec<Binding> {
             kind: Button {
                 on: 60.0,
                 off: 45.0,
-                hold: 0.0,
+                hold: ARM_RAISE_HOLD,
             },
             target: Target::Y,
         },
@@ -141,7 +146,7 @@ pub fn default_bindings() -> Vec<Binding> {
             kind: Button {
                 on: 60.0,
                 off: 45.0,
-                hold: 0.0,
+                hold: ARM_RAISE_HOLD,
             },
             target: Target::B,
         },
@@ -213,7 +218,7 @@ pub fn default_bindings() -> Vec<Binding> {
         },
         // Start: both arms up, held for 1 s. Needed to restart games (the
         // Godot test demo waits at game over for Start). The hold keeps it
-        // from firing during play; Y and B still fire while the arms go up.
+        // from firing during play. It mutes Y and B (see `Signal::parts`).
         Binding {
             signal: Signal::BothArmsRaised,
             kind: Button {
@@ -275,6 +280,9 @@ pub struct Mapper {
     /// Per button: how long its condition has been true (`None` = false).
     /// Separate from the output because of the hold time.
     active_for: Vec<Option<f32>>,
+    /// Per button: muted by an active combined gesture (see `Signal::parts`)
+    /// until its own condition ends.
+    muted: Vec<bool>,
     floor: FloorTracker,
     /// Remaining jump-lock time (s), see [`JUMP_LOCK`].
     jump_lock: f32,
@@ -289,6 +297,7 @@ impl Mapper {
         let neutral = vec![None; bindings.len()];
         let active_for = vec![None; bindings.len()];
         Self {
+            muted: vec![false; bindings.len()],
             active_for,
             bindings,
             states,
@@ -387,6 +396,28 @@ impl Mapper {
             *state = ControlState { signal, output };
         }
 
+        // A combined gesture mutes the buttons on its parts while its
+        // condition is true (before its hold ends, so Y/B go off as soon as
+        // both arms are up). The mute lasts until the part's own condition
+        // ends: lowering the arms one by one must not press Y/B again.
+        for (muted, active) in self.muted.iter_mut().zip(&self.active_for) {
+            *muted &= active.is_some();
+        }
+        for (b, active) in self.bindings.iter().zip(&self.active_for) {
+            let parts = b.signal.parts();
+            if active.is_none() || parts.is_empty() {
+                continue;
+            }
+            for (part, muted) in self.bindings.iter().zip(&mut self.muted) {
+                *muted |= parts.contains(&part.signal);
+            }
+        }
+        for (s, muted) in self.states.iter_mut().zip(&self.muted) {
+            if *muted {
+                s.output = 0.0;
+            }
+        }
+
         let jumping = self
             .bindings
             .iter()
@@ -444,7 +475,7 @@ fn axis(v: f32, from: f32, to: f32, bipolar: bool, deadzone: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::pose::Joint;
-    use crate::signals::tests::standing;
+    use crate::signals::tests::{set, standing};
 
     fn button(on: f32, off: f32) -> Mapper {
         Mapper::new(vec![Binding {
@@ -517,6 +548,70 @@ mod tests {
         assert_eq!(run(0.6, 0.3), 1.0, "held 1.1 s in total");
         assert_eq!(run(0.2, 0.1), 0.0, "released below off");
         assert_eq!(run(0.6, 0.5), 0.0, "a new hold starts over");
+    }
+
+    /// Default bindings over a sequence of (right arm up, left arm up, secs);
+    /// returns which of Y, B, Start were ever pressed in each phase.
+    fn arms_sequence(phases: &[(bool, bool, f32)]) -> Vec<[bool; 3]> {
+        let mut m = Mapper::new(default_bindings());
+        let out = |m: &Mapper, t: Target| {
+            let i = m.bindings.iter().position(|b| b.target == t).unwrap();
+            m.states[i].output > 0.5
+        };
+        phases
+            .iter()
+            .map(|&(right, left, secs)| {
+                let mut p = standing();
+                if right {
+                    set(&mut p, Joint::RightElbow, 260.0, 50.0);
+                    set(&mut p, Joint::RightWrist, 260.0, 0.0);
+                }
+                if left {
+                    set(&mut p, Joint::LeftElbow, 340.0, 50.0);
+                    set(&mut p, Joint::LeftWrist, 340.0, 0.0);
+                }
+                let mut seen = [false; 3];
+                for _ in 0..(secs / DT).round() as usize {
+                    m.update(Some(&p), &[], DT, Calibration::default());
+                    for (k, t) in [Target::Y, Target::B, Target::Start]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        seen[k] |= out(&m, t);
+                    }
+                }
+                seen
+            })
+            .collect()
+    }
+
+    #[test]
+    fn one_arm_raised_presses_after_the_short_hold() {
+        let seen = arms_sequence(&[(true, false, 0.1), (true, false, 0.2)]);
+        assert_eq!(seen, [[false; 3], [true, false, false]]);
+    }
+
+    #[test]
+    fn start_gesture_mutes_y_and_b_up_and_down() {
+        let seen = arms_sequence(&[
+            (false, false, 0.5),
+            (true, false, 0.13), // right arm first, shorter than the hold
+            (true, true, 1.5),   // both up: Start after 1 s, no Y/B
+            (true, false, 0.5),  // lowering the left arm first: Y stays muted
+            (false, false, 0.5),
+            (true, false, 0.5), // a new one-arm raise presses Y again
+        ]);
+        assert_eq!(
+            seen,
+            [
+                [false, false, false],
+                [false, false, false],
+                [false, false, true],
+                [false, false, false],
+                [false, false, false],
+                [true, false, false],
+            ]
+        );
     }
 
     #[test]
