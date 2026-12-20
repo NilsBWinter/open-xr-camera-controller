@@ -73,7 +73,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 | 2b | Hand state: open vs. closed per hand (no fine finger tracking needed). Idea: crop around MoveNet wrists → small hand-landmark model (e.g. MediaPipe 21-point) → classify from finger geometry | planned (user requirement) |
 | 3.1+3.2 | One Euro keypoint smoothing (tunable in UI) + 2D joint angles (shoulder, elbow, hip, knee × L/R) in side panel and on image (v0.3.0, PR #3) | user-tested 2026-12-20: angles look right; default smoothing OK |
 | 3.3 | Generic input-mapping layer: body signals → controls (buttons with hysteresis, axes with range + dead zone), bindings as data, live Controls panel, sideways position + Set center (v0.4.0, PR #4) | user-tested 2026-12-20: arm gestures, position, panel OK |
-| 4 | Output: virtual gamepad via Linux uinput (`evdev` crate), Xbox-style buttons + sticks | planned |
+| 4 | Output: virtual gamepad via Linux uinput (`evdev` crate), Xbox-style buttons + sticks (v0.5.0, `feature/virtual-gamepad`) | built; live-tested with the pad monitor 2026-12-20; **game test pending (user)** |
 | 5 | Output: VR controllers (Valve Index style) via a SteamVR/OpenVR driver fed by the app over local IPC. Needs 3D hand position + orientation, hand open/closed (2b) for grip/trigger | planned |
 | 6 | Tracking-data API for other apps (e.g. OSC/UDP or WebSocket) | idea |
 | 7 | Mapping profiles (TOML) per game + mapping editor in the UI | planned |
@@ -126,9 +126,18 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   one `ControlState { signal, output }` per binding.
 - Default mapping (`default_bindings()`): right/left arm raised (ArmRaise on 60° / off 45°) → A/B;
   right/left arm out sideways (ArmOut on 0.9 / off 0.75) → RB/LB; squat (KneesAngle on 130° / off 150°) → X;
-  step sideways (BodyX −0.4..0.4, dead zone 0.25) → left stick X; lean (−0.25..0.25, dead zone 0.2) → right
-  stick X; elbow bend (160°→60°) → LT/RT. Raise and out are **geometrically exclusive**: above 45° elevation
-  ArmOut ≤ cos 45° = 0.71, below its 0.75 off-threshold.
+  step sideways (BodyX −0.4..0.4) → left stick X (dead zone 0.35); lean (−0.25..0.25, dead zone 0.2) → right stick X. **Triggers are unmapped** (see gotchas).
+  Raise and out are **geometrically exclusive**: above 45° elevation ArmOut ≤ cos 45° = 0.71, below its 0.75 off-threshold.
+- `src/gamepad.rs`: `VirtualGamepad` = uinput device "Open XR Camera Controller" with **Xbox 360 USB ids
+  (045e:028e)** so games/SDL/Steam know the layout. Keys BTN_SOUTH/EAST/NORTH/WEST (A/B/X/Y), TL/TR, START/SELECT
+  (+ MODE, THUMBL/R advertised only); axes ABS_X/Y/RX/RY ±32767 (**evdev Y: + = down**, mapping + = up, so it's negated),
+  ABS_Z/RZ triggers 0..255, ABS_HAT0X/Y D-pad −1..1. `GamepadState::from_controls` merges bindings (buttons OR,
+  sticks strongest, triggers max); only changed values are emitted. Created by the capture loop while
+  `Shared.gamepad_enabled` (UI toolbar "🎮 Gamepad output", **off at start**); dropping it emits neutral first.
+  `Shared.gamepad_status` shows the node or error in the status bar.
+- `examples/pad_monitor.rs`: reads the virtual pad like a game and prints every change (survives the device
+  coming and going). Run in the background with `stdbuf -oL … > log` and analyze the log (presses, overlaps,
+  stick distribution). `cargo test -- --ignored` runs a real-uinput round-trip test.
 - UI draws the skeleton with egui's painter over the image rect, clipped to it (joints with score < 0.3 hidden),
   "Show skeleton" toggle, status bar shows inference ms. Side panel has a fixed width (380). The Controls grid
   uses fixed-width cells (`fixed_width()` helper) and non-wrapping labels.
@@ -178,10 +187,11 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   **2 = "PC-LM1E Camera"** (normal webcam, 160x120 … 1280x720, 640x480 MJPEG @30).
   Indexes 1 and 3 are V4L metadata nodes: opening them fails with
   "Could not get device property CameraFormat", so `list_cameras()` filters them out.
-- `/dev/video*` is accessible to the user (ACL). **`/dev/uinput` is root-only**
-  (`crw------- root root`): step 4 needs a udev rule, e.g.
-  `KERNEL=="uinput", GROUP="input", MODE="0660"` plus adding the user to `input`
-  (or `TAG+="uaccess"`).
+- `/dev/video*` is accessible to the user (ACL). **`/dev/uinput`**: root-only by default, but on the dev machine
+  the Steam snap's udev rule (`/etc/udev/rules.d/70-snap.steam.rules`, uaccess) gives the logged-in user an ACL,
+  so no own rule was needed. A target mini-PC without Steam needs a rule, e.g.
+  `KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"`
+  (or `GROUP="input", MODE="0660"` + user in `input`). The created event node is readable by the user (joystick uaccess).
 - **VR hardware available:** Valve Index (older cabled model) with Lighthouse base stations, headset
   and real Index controllers; SteamVR installed (Index needs to be connected first). SteamVR can also run
   without a headset (null driver). The real controllers are the reference for comparing our emulated ones.
@@ -231,6 +241,12 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   `org.gnome.Shell.Screenshot` returns AccessDenied. Use the app's `OXR_SCREENSHOT_DIR` option instead.
 - Debugging technique that worked: a temporary env-var-gated `eprintln!` in the capture loop logging joint
   coordinates/scores + signal values, a scripted movement sequence by the user, then parsing the log.
+- **Triggers from elbow bend overlap every arm gesture** (raising an arm bends the elbow): live log showed LT/RT
+  at 255 during A/B. Removed from the default mapping; planned source: hand closed (2b).
+- **Positional axes need a generous dead zone:** with 0.25 the stick rested at 0.01–0.12 instead of 0 (body sway),
+  so a character would creep. Now 0.35.
+- In the pad log, events of one frame come in a batch (keys in BUTTONS order, then axes); a press and a release in
+  the same batch is a transition, not an overlap. The monitor doesn't print SYN boundaries.
 - Gesture thresholds (step 3.3+) must use hysteresis (separate on/off thresholds) and operate on the
   smoothed pose.
 
@@ -259,4 +275,6 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - 2026-12-20: A/B use `ArmRaise` (degrees) instead of `HandHeight`, to be exclusive with RB/LB.
 - 2026-12-20: UI numbers refresh at ~7 Hz (150 ms); inputs and indicators stay at camera rate.
 - 2026-12-20: Future feature (user): placement guide / setup calibration so the person stands where body tracking recognizes them well (roadmap #8).
+- 2026-12-20: Step 4: uinput gamepad as Xbox 360 clone, output off by default, toggled in the toolbar.
+- 2026-12-20: Live pad test: gestures separate per arm; step dead zone 0.25 → 0.35; elbow → trigger bindings removed.
 - 2026-12-20: Tentative plan for later: MoveNet (17 COCO keypoints) via `ort`, gamepad via `evdev` uinput.

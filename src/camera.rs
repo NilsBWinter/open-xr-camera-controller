@@ -14,6 +14,7 @@ use std::{
 use anyhow::Result;
 
 use crate::{
+    gamepad::{GamepadState, VirtualGamepad},
     mapping::{Binding, ControlState, Mapper},
     pose::{MODEL_PATH, Pose, PoseConfig, PoseEstimator},
     signals::Calibration,
@@ -83,6 +84,10 @@ pub struct Shared {
     pub smoothing: SmoothingConfig,
     /// Per-person calibration; the UI may change it at any time.
     pub calibration: Calibration,
+    /// Whether the virtual gamepad should exist and receive inputs (set by the UI).
+    pub gamepad_enabled: bool,
+    /// Gamepad device node or error, while enabled.
+    pub gamepad_status: Option<String>,
 }
 
 /// Runs a capture loop on its own thread until dropped.
@@ -166,6 +171,10 @@ fn capture_loop(
     let mut smoother = PoseSmoother::default();
     let mut mapper = Mapper::new(bindings);
     let mut last_frame: Option<Instant> = None;
+    // Created when the UI enables output, dropped (inputs released, device
+    // removed) when it is disabled or this loop ends.
+    let mut gamepad: Option<VirtualGamepad> = None;
+    let mut gamepad_enabled = false;
 
     let mut count = 0u32;
     let mut window = Instant::now();
@@ -198,11 +207,34 @@ fn capture_loop(
         let pose = raw_pose
             .as_ref()
             .map(|p| smoother.smooth(p, dt, height as f32, s.smoothing));
+        let controls = mapper.update(pose.as_ref(), dt, s.calibration).to_vec();
+
+        if s.gamepad_enabled != gamepad_enabled {
+            gamepad_enabled = s.gamepad_enabled;
+            gamepad = None;
+            s.gamepad_status = None;
+            if gamepad_enabled {
+                match VirtualGamepad::create() {
+                    Ok(g) => {
+                        s.gamepad_status = Some(format!("Gamepad on ({})", g.node));
+                        gamepad = Some(g);
+                    }
+                    Err(e) => s.gamepad_status = Some(format!("Gamepad error: {e}")),
+                }
+            }
+        }
+        if let Some(g) = &mut gamepad
+            && let Err(e) = g.set(GamepadState::from_controls(&mapper.bindings, &controls))
+        {
+            s.gamepad_status = Some(format!("Gamepad error: {e}"));
+            gamepad = None;
+        }
+
         s.latest = Some(Frame {
             width,
             height,
             rgb: image.into_raw(),
-            controls: mapper.update(pose.as_ref(), dt, s.calibration).to_vec(),
+            controls,
             pose,
             raw_pose,
         });

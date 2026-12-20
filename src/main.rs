@@ -1,5 +1,6 @@
 mod angles;
 mod camera;
+mod gamepad;
 mod mapping;
 mod pose;
 mod signals;
@@ -47,6 +48,9 @@ struct App {
     /// Owned by the UI and pushed to the worker, so it survives camera switches.
     smoothing: SmoothingConfig,
     calibration: Calibration,
+    /// Send controls to the virtual gamepad. Off at start: body movement
+    /// must never reach a game unless the user switched it on.
+    gamepad_enabled: bool,
     /// Active body → controller mapping (sent to the worker on camera start).
     bindings: Vec<Binding>,
     /// Live control states of the frame currently shown, in binding order.
@@ -124,6 +128,7 @@ impl App {
             show_raw: false,
             smoothing: SmoothingConfig::default(),
             calibration: Calibration::default(),
+            gamepad_enabled: false,
             bindings: default_bindings(),
             controls: Vec::new(),
             readout_pose: None,
@@ -182,6 +187,7 @@ impl App {
             let mut s = worker.shared.lock().unwrap();
             s.smoothing = self.smoothing;
             s.calibration = self.calibration;
+            s.gamepad_enabled = self.gamepad_enabled;
             s.latest.take()
         }) else {
             return;
@@ -247,6 +253,11 @@ impl eframe::App for App {
                 }
                 ui.separator();
                 ui.checkbox(&mut self.show_skeleton, "Show skeleton");
+                ui.separator();
+                ui.checkbox(&mut self.gamepad_enabled, "🎮 Gamepad output")
+                    .on_hover_text(
+                        "Create a virtual Xbox-style controller and send the mapped inputs to it",
+                    );
             });
         });
 
@@ -262,6 +273,16 @@ impl eframe::App for App {
                     ));
                     if let Some(e) = &s.pose_error {
                         ui.colored_label(Color32::RED, e);
+                    }
+                    match &s.gamepad_status {
+                        Some(g) if g.contains("error") => {
+                            ui.colored_label(Color32::RED, g);
+                        }
+                        Some(g) => {
+                            ui.label("|");
+                            ui.colored_label(Color32::from_rgb(60, 220, 90), g);
+                        }
+                        None => {}
                     }
                 });
             } else {
