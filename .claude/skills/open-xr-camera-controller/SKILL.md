@@ -47,6 +47,13 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   PRs yourself unless the user asks. The user reviews/tests and merges on GitHub.
 - After a PR is merged: `git switch main && git pull`, tag the merge commit `vX.Y.Z`
   (annotated), and push the tag only (`git push origin vX.Y.Z`). Delete the local feature branch.
+- **Signed commits required:** GitHub `main` is protected and only accepts verified signatures.
+  The repo-local git config signs every commit/tag with the user's SSH key (`gpg.format=ssh`,
+  `user.signingkey=~/.ssh/id_ecdsa.pub`, `commit.gpgsign=true`, `tag.gpgsign=true`, local verification via
+  `.git/allowed_signers`). The key must be registered on GitHub as a **Signing key**, and that has to happen
+  *before* pushing: GitHub verifies signatures at push time. Never commit with `--no-gpg-sign`.
+  If a branch has unsigned commits, re-sign it with `git rebase --force-rebase <base>` and force-push
+  **that feature branch only** (`--force-with-lease`).
 - `Cargo.lock` is committed (this is a binary crate).
 - Remote: `origin` = GitHub `NilsBWinter/open-xr-camera-controller`, `gh` CLI is authenticated.
 
@@ -55,7 +62,8 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 | # | Step | Status |
 |---|------|--------|
 | 1 | UI window that shows the live webcam picture, with a camera picker | done: v0.1.0 (2026-12-20) |
-| 2 | Pose estimation: MoveNet Lightning (ONNX via `ort`) + skeleton overlay in the UI (v0.2.0, `feature/pose-tracking`) | built, awaiting user test |
+| 2 | Pose estimation: MoveNet Lightning (ONNX via `ort`) + skeleton overlay in the UI | v0.2.0, PR #1 |
+| 2a | Performance pass for low-end hardware: ORT threads/spinning, bench tool (v0.2.1, `feature/performance`) | built |
 | 2b | Hand state: open vs. closed per hand (no fine finger tracking needed). Idea: crop around MoveNet wrists → small hand-landmark model (e.g. MediaPipe 21-point) → classify from finger geometry | planned (user requirement) |
 | 3 | Gesture detection from keypoints (hand raised, lean, squat, jump, …) with smoothing/debounce | planned |
 | 4 | Virtual gamepad via Linux uinput (`evdev` crate), Xbox-style buttons + sticks | planned |
@@ -100,6 +108,14 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   (keep `env` alive), inputs via `TensorRef::from_array_view(([1,192,192,3], &buf[..]))` and
   `ort::inputs!["input" => t]`, outputs via `outputs["output_0"].try_extract_tensor::<f32>()`.
   No `ndarray` needed.
+- **ORT threading: `PoseConfig { threads: 2, spinning: false }` (default).** Measured on the dev
+  machine (release build, 640x480 @30 fps): ORT's default (all cores, spinning) burns **~560% CPU**
+  (idle threads busy-wait) for 2.9 ms inference. Spinning off: 49% / 3.7 ms. 2 threads: **35% / 5.3 ms**.
+  1 thread: 29% / 7.4 ms. 2 threads keeps headroom for slower mini-PC CPUs. Always disable spinning.
+- **Measuring CPU:** `cargo run --release --example bench` (env `CAM`, `T`, `SPIN`) prints per-stage
+  timings and process CPU%. **`taskset` does not constrain ORT** (it sets its own thread affinity), so
+  simulate weak hardware by limiting ORT threads, not with taskset. Release numbers (dev machine): MJPEG decode
+  640x480 ≈ 2.2 ms, letterbox+inference ≈ 5 ms. Whole app with UI ≈ 30% of one core, ~150 MB RSS.
 - **`[profile.dev.package."*"] opt-level = 3`** in Cargo.toml: dependency code (JPEG
   decoding, later the model runtime) is unusably slow unoptimized; our own crate stays a fast debug build.
 - Rust edition 2024 (let-chains are available).
@@ -153,4 +169,6 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - 2026-12-20: Context from user: purpose = health/sport tracking + rehab gamification; target =
   low-end mini-PC + webcam; possible Orbbec depth camera later.
 - 2026-12-20: Git: finished features are pushed to their feature branch + PR to `main`; never push to `main`.
+- 2026-12-20: Perf pass: ORT limited to 2 threads, spinning off (from ~560% to ~35% CPU). Bench tool added.
+- 2026-12-20: GitHub `main` requires signed commits → SSH commit signing configured repo-locally.
 - 2026-12-20: Tentative plan for later: MoveNet (17 COCO keypoints) via `ort`, gamepad via `evdev` uinput.
