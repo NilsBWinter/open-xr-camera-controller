@@ -270,6 +270,18 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   to the torso) doesn't change when the body turns about the vertical axis. Lengths do.
 - **Wrist confidence is often only 0.25–0.6** at full-body distance (640x480, Lightning), so it hovers around
   `MIN_SCORE`. Use the wrist when visible and fall back to the elbow. The mapper's dropout grace handles the rest.
+- **Corrupt MJPEG frames silently killed the capture thread (fixed in v0.7.1).** nokhwa decodes MJPEG with `mozjpeg`,
+  which reports libjpeg *fatal* errors via `std::panic::resume_unwind`: an unwind that **skips the panic hook, so nothing
+  is printed**. Neither crate catches it. Symptom (user, first real game test in a Godot demo): video frozen, virtual
+  gamepad gone, no error in status bar or terminal, UI still responsive. Found with
+  `sudo gdb -p <pid> -batch -ex "thread apply all bt"` (no capture thread left; `ptrace_scope=1` blocks attaching without
+  sudo). Probed: all-zero frame, stray marker in scan data, garbled DHT/SOF → unwind; truncated or zeroed scan data only
+  warns. Fix: `camera::decode_guarded` (catch_unwind around `decode_image`, bad frames skipped and counted in the status
+  bar, 30 in a row = camera error) + a `catch_unwind` safety net around the whole capture loop (thread named `capture`)
+  that shows any exit in red (`Shared::capture_error`) and clears mutex poison. **Rule: wrap every decode/FFI call that
+  may unwind, and never let the capture thread end without a visible message.**
+- **Godot demo needs Start for restart:** the user's Godot test game waits at game over for Start (Godot button 6) or Enter;
+  quit is Back (button 4) or Escape. No body gesture maps to Start/Back yet (idea: both arms raised and held ~1 s).
 - **Hand landmarks at 640x480 work better than expected** (live test 2026-12-20): hand crops are only 50–100 camera px,
   yet fingers and fists are recognizable. Best with arms stretched to the side and when standing closer than full-body
   distance. Weak spots: arm hanging at the side (hand edge-on against dark clothes, presence 0.1–0.5), arm stretched
@@ -340,6 +352,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - 2026-12-20: Jump → A (standard jump button), right arm raise moved to Y. User wanted jump + step pulses.
 - 2026-12-20: Squat via shoulder height above the remembered floor; jump via shoulder rise gated by feet; jump
   lock (user idea) and step lock. All thresholds from logged user data (`OXR_SIGNAL_LOG`).
+- 2026-12-20: v0.7.1 fix: corrupt MJPEG frames are skipped instead of silently ending capture (see gotchas).
 - 2026-12-20: Hands (2b): MediaPipe hand landmark model on pose-based crops at 640x480 (no higher resolution needed),
   MediaPipe-style landmark tracking, openness = fingertip distance / palm length → **analog** LT/RT (user choice).
   Hanging arms stay a known weak spot.

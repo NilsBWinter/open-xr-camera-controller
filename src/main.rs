@@ -277,8 +277,15 @@ impl eframe::App for App {
                         "{}   |   {:.1} fps   |   pose {:.1} ms   |   hands {:.1} ms",
                         s.status, s.fps, s.inference_ms, s.hand_ms
                     ));
+                    if let Some(e) = &s.capture_error {
+                        ui.colored_label(Color32::RED, e);
+                    }
                     if let Some(e) = &s.pose_error {
                         ui.colored_label(Color32::RED, e);
+                    }
+                    if s.skipped_frames > 0 {
+                        ui.label(format!("|   {} corrupt frames skipped", s.skipped_frames))
+                            .on_hover_text("The camera sent frames that could not be decoded; they were dropped");
                     }
                     match &s.gamepad_status {
                         Some(g) if g.contains("error") => {
