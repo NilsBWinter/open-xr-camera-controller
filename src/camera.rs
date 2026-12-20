@@ -21,7 +21,7 @@ use crate::{
     mapping::{Binding, ControlState, Mapper},
     motion::FloorTracker,
     pose::{Joint, MODEL_PATH, Pose, PoseConfig, PoseEstimator},
-    signals::{Calibration, Signal},
+    signals::{Calibration, Signal, body_unit},
     smoothing::{PoseSmoother, SmoothingConfig},
 };
 use nokhwa::{
@@ -373,7 +373,13 @@ struct SignalLog {
 
 impl SignalLog {
     /// Signals logged besides the bound ones.
-    const EXTRA: [Signal; 3] = [Signal::Squat, Signal::ShoulderHeight, Signal::KneesAngle];
+    const EXTRA: [Signal; 5] = [
+        Signal::Squat,
+        Signal::ShoulderHeight,
+        Signal::KneesAngle,
+        Signal::HandHeight(Side::Left),
+        Signal::HandHeight(Side::Right),
+    ];
     /// Joints whose confidence is logged.
     const JOINTS: [Joint; 12] = [
         Joint::LeftElbow,
@@ -424,6 +430,11 @@ impl SignalLog {
             header.extend(bindings.iter().map(|b| format!("out {}", b.target.label())));
             header.extend(Self::EXTRA.iter().map(|s| s.name()));
             header.extend(["feet rise".to_string(), "jump (shoulder rise)".to_string()]);
+            header.extend([
+                "raw wrist gap (bu)".to_string(),
+                "raw wrist L below shoulders (bu)".to_string(),
+                "raw wrist R below shoulders (bu)".to_string(),
+            ]);
             for side in ["left", "right"] {
                 header.push(format!("hand presence {side}"));
                 header.push(format!("hand openness {side}"));
@@ -441,6 +452,22 @@ impl SignalLog {
         );
         row.push(fmt(pose.and_then(|p| floor.feet_rise(p))));
         row.push(fmt(pose.and_then(|p| floor.jump(p))));
+        // Wrist geometry for the arms-crossed gesture, ignoring confidence
+        // (logged separately), so thresholds can be tuned from low scores.
+        let raw = pose.and_then(|p| {
+            let unit = body_unit(p)?;
+            let (ls, rs) = (p.joint(Joint::LeftShoulder), p.joint(Joint::RightShoulder));
+            let shoulder_y = (ls.y + rs.y) / 2.0;
+            let (lw, rw) = (p.joint(Joint::LeftWrist), p.joint(Joint::RightWrist));
+            Some([
+                (lw.x - rw.x).abs() / unit,
+                (lw.y - shoulder_y) / unit,
+                (rw.y - shoulder_y) / unit,
+            ])
+        });
+        for i in 0..3 {
+            row.push(fmt(raw.map(|r| r[i])));
+        }
         for side in [Side::Left, Side::Right] {
             // Logged even below the presence threshold, to tune it.
             let hand = hands.iter().find(|h| h.side == side);

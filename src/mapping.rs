@@ -63,7 +63,7 @@ impl Target {
             Self::LeftBumper => "LB",
             Self::RightBumper => "RB",
             Self::Start => "Start",
-            Self::Select => "Select",
+            Self::Select => "Back", // Xbox name; BTN_SELECT, Godot button 4
             Self::DPadUp => "D-pad ↑",
             Self::DPadDown => "D-pad ↓",
             Self::DPadLeft => "D-pad ←",
@@ -222,6 +222,17 @@ pub fn default_bindings() -> Vec<Binding> {
                 hold: 1.0,
             },
             target: Target::Start,
+        },
+        // Back: forearms crossed in front of the chest, held for 1 s (user
+        // choice). Measured as a small wrist gap at chest height.
+        Binding {
+            signal: Signal::ArmsCrossed,
+            kind: Button {
+                on: 0.3,
+                off: 0.45,
+                hold: 1.0,
+            },
+            target: Target::Select,
         },
         // Closing a hand pulls its trigger, analog: half-closed = half
         // pressed (a grip for VR later). Logged 2026-12-20: fist 0.7–1.0,
