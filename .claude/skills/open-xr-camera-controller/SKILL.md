@@ -33,7 +33,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 
 | # | Step | Status |
 |---|------|--------|
-| 1 | UI window that shows the live webcam picture, with a camera picker (v0.1.0, `feature/webcam-viewer`) | built, awaiting user test |
+| 1 | UI window that shows the live webcam picture, with a camera picker | done: v0.1.0 (2026-12-20) |
 | 2 | Pose estimation (e.g. MoveNet ONNX via `ort`) + skeleton overlay in the UI | next |
 | 3 | Gesture detection from keypoints (hand raised, lean, squat, jump, …) with smoothing/debounce | planned |
 | 4 | Virtual gamepad via Linux uinput (`evdev` crate), Xbox-style buttons + sticks | planned |
