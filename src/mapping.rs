@@ -10,7 +10,7 @@
 //! neutral, so a game never sees a stuck input. Shorter dropouts (a single
 //! low-confidence frame) hold the last output to avoid flicker.
 
-use crate::angles::{AngleKind, Side};
+use crate::angles::Side;
 use crate::pose::Pose;
 use crate::signals::{Calibration, Signal};
 
@@ -149,7 +149,7 @@ pub fn default_bindings() -> Vec<Binding> {
                 from: -0.4,
                 to: 0.4,
                 bipolar: true,
-                deadzone: 0.25,
+                deadzone: 0.35,
             },
             target: Target::LeftStickX,
         },
@@ -163,26 +163,8 @@ pub fn default_bindings() -> Vec<Binding> {
             },
             target: Target::RightStickX,
         },
-        Binding {
-            signal: Signal::Angle(AngleKind::Elbow, Side::Left),
-            kind: Axis {
-                from: 160.0,
-                to: 60.0,
-                bipolar: false,
-                deadzone: 0.1,
-            },
-            target: Target::LeftTrigger,
-        },
-        Binding {
-            signal: Signal::Angle(AngleKind::Elbow, Side::Right),
-            kind: Axis {
-                from: 160.0,
-                to: 60.0,
-                bipolar: false,
-                deadzone: 0.1,
-            },
-            target: Target::RightTrigger,
-        },
+        // Triggers are intentionally unmapped: elbow bend fired them during
+        // every arm gesture (live test 2026-12-20). Planned: hand closed (step 2b).
     ]
 }
 

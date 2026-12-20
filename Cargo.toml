@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 eframe = "0.38.1"
+evdev = "0.13.2"
 nokhwa = { version = "0.10.11", features = ["input-native"] }
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-rustls", "api-31"] }
 
