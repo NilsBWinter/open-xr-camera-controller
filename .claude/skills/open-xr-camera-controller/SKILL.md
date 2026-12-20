@@ -9,12 +9,18 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 
 ## Purpose & constraints (drive every design decision)
 
-- **Real-world purpose:** tracking health and sport activities, and **gamification of sports
-  rehabilitation exercises** (exercises become game input). The gamepad is the bridge to games.
-  Implications: tracking quality and robustness matter, not just "button pressed". Joint angles,
-  repetition counting and range of motion are likely future features. Thresholds must be
-  calibratable per person (rehab patients have a limited range of motion). Treat body data as sensitive:
-  process locally, no network calls at runtime.
+- **What the app is: a body-tracking input device / interface (API), a replacement for VR
+  controllers.** It turns body and hand movements into the *standard input* of existing devices:
+  a **gamepad** (e.g. Xbox layout) and **VR controllers (e.g. Valve Index controllers)**, and possibly a
+  tracking-data API for other apps. Games/VR apps consume that input unchanged.
+- **What the app is NOT: an exercise app.** Do **not** build exercises, repetition counting, scores,
+  rehab programs or other activity logic into the app (user decision 2026-12-20). Health/sport/rehab
+  gamification is a *use case* realized by games that consume our input. The app's job is generic,
+  reliable, low-latency mapping: body → controls.
+- Implications: tracking quality, latency and robustness matter. Mappings (which movement drives
+  which button/axis/controller pose) are data/config, not hard-coded. Thresholds and ranges must be
+  calibratable per person (e.g. limited range of motion). Body data is sensitive: process locally,
+  no network calls at runtime except outputs the user configured.
 - **Target hardware: low-end** (small computer / mini-PC + webcam). Optimize for low CPU,
   no GPU assumed. Prefer the light model variant, keep the capture resolution low, avoid per-frame
   allocations and redundant copies, and keep the UI optional or cheap (the tracking must not depend on it).
@@ -62,12 +68,15 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 | # | Step | Status |
 |---|------|--------|
 | 1 | UI window that shows the live webcam picture, with a camera picker | done: v0.1.0 (2026-12-20) |
-| 2 | Pose estimation: MoveNet Lightning (ONNX via `ort`) + skeleton overlay in the UI | v0.2.0, PR #1 |
-| 2a | Performance pass for low-end hardware: ORT threads/spinning, bench tool (v0.2.1, `feature/performance`) | built |
+| 2 | Pose estimation: MoveNet Lightning (ONNX via `ort`) + skeleton overlay in the UI | done: v0.2.0 (PR #1) |
+| 2a | Performance pass for low-end hardware: ORT threads/spinning, bench tool | done: v0.2.1 (PR #2) |
 | 2b | Hand state: open vs. closed per hand (no fine finger tracking needed). Idea: crop around MoveNet wrists → small hand-landmark model (e.g. MediaPipe 21-point) → classify from finger geometry | planned (user requirement) |
-| 3 | Gesture detection from keypoints (hand raised, lean, squat, jump, …) with smoothing/debounce | planned |
-| 4 | Virtual gamepad via Linux uinput (`evdev` crate), Xbox-style buttons + sticks | planned |
-| 5 | Mapping config (TOML) + editing the gesture→button mapping in the UI | planned |
+| 3.1+3.2 | One Euro keypoint smoothing (tunable in UI) + 2D joint angles (shoulder, elbow, hip, knee × L/R) in side panel and on image (v0.3.0, PR #3) | user-tested 2026-12-20: angles look right; default smoothing OK |
+| 3.3 | Generic input-mapping layer: pose → abstract controls (digital buttons with hysteresis, analog axes), defined as data, shown live. No exercise semantics | next (user chose: gamepad first) |
+| 4 | Output: virtual gamepad via Linux uinput (`evdev` crate), Xbox-style buttons + sticks | planned |
+| 5 | Output: VR controllers (Valve Index style) via a SteamVR/OpenVR driver fed by the app over local IPC. Needs 3D hand position + orientation, hand open/closed (2b) for grip/trigger | planned |
+| 6 | Tracking-data API for other apps (e.g. OSC/UDP or WebSocket) | idea |
+| 7 | Mapping profiles (TOML) per game + mapping editor in the UI | planned |
 
 ## Architecture
 
@@ -85,6 +94,15 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - Pose runs on the capture thread right after decoding, and the `Pose` travels inside `Frame`
   so overlay and image always match. If the model fails to load, video still works and
   `Shared.pose_error` is shown in the status bar.
+- `src/smoothing.rs`: `PoseSmoother` = One Euro filter per joint and axis, on coordinates normalized
+  by frame height (resolution-independent). Joints below `MIN_SCORE` reset their filter (no dragging
+  toward garbage). dt outside 1 ms..0.5 s restarts all filters. Defaults `min_cutoff = 1.0 Hz`, `beta = 5.0`.
+  The UI owns the `SmoothingConfig` and pushes it into `Shared` each frame (survives camera switches).
+  `Frame` carries `pose` (smoothed: use for everything) and `raw_pose` (debug comparison only).
+- `src/angles.rs`: `AngleKind::{Shoulder, Elbow, Hip, Knee}` × `Side::{Left, Right}`, angle at the
+  middle joint in degrees (180 = straight), `None` if a joint is below `MIN_SCORE`.
+  Shoulder = hip–shoulder–elbow (arm raise vs torso), hip = shoulder–hip–knee.
+- `pose::MIN_SCORE` (0.3) is the single visibility threshold used everywhere.
 - UI draws the skeleton with egui's painter over the image rect (joints with score < 0.3 hidden),
   "Show skeleton" toggle, status bar shows inference ms.
 - Later stages (gestures, gamepad) should also run off the UI thread and publish
@@ -131,6 +149,9 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   (`crw------- root root`): step 4 needs a udev rule, e.g.
   `KERNEL=="uinput", GROUP="input", MODE="0660"` plus adding the user to `input`
   (or `TAG+="uaccess"`).
+- **VR hardware available:** Valve Index (older cabled model) with Lighthouse base stations, headset
+  and real Index controllers; SteamVR installed (Index needs to be connected first). SteamVR can also run
+  without a headset (null driver). The real controllers are the reference for comparing our emulated ones.
 - `v4l2-ctl` is not installed; probe formats with nokhwa's `compatible_camera_formats()` instead.
 
 ## Gotchas
@@ -154,8 +175,16 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - **Stereo 3D camera + MoveNet:** the 1920x960 frame shows the scene twice side by side, but
   MoveNet SinglePose expects one person. Use the PC-LM1E camera for tracking. Open idea: crop
   one eye (left half) of the stereo camera, later use both halves for depth.
-- Keypoints jitter frame to frame. Gesture detection (step 3) should smooth them (e.g. a One Euro
-  filter or EMA) and use hysteresis/debounce on thresholds.
+- **VR controllers need 6DoF** (3D position + rotation) at the headset rate (90+ Hz). A 30 fps webcam
+  gives 2D only, so depth (stereo 3D camera, depth camera, or an estimate from body proportions) and
+  interpolation/prediction in the driver will be needed. Plan for this early in data structures (optional z).
+- **Angles are 2D (image plane).** Movement toward/away from the camera foreshortens them, e.g. an arm
+  raised forward reads wrong from the front. Each exercise needs a defined camera view (frontal vs. side-on).
+  True 3D angles need a depth camera (Orbbec). Never present these as clinical-grade measurements.
+- **Left/right** = the person's own side (MoveNet convention). Facing an unmirrored camera, the person's
+  left appears on the image's right.
+- Gesture thresholds (step 3.3+) must use hysteresis (separate on/off thresholds) and operate on the
+  smoothed pose.
 
 ## Decision log
 
@@ -171,4 +200,9 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - 2026-12-20: Git: finished features are pushed to their feature branch + PR to `main`; never push to `main`.
 - 2026-12-20: Perf pass: ORT limited to 2 threads, spinning off (from ~560% to ~35% CPU). Bench tool added.
 - 2026-12-20: GitHub `main` requires signed commits → SSH commit signing configured repo-locally.
+- 2026-12-20: Step 3 split into small parts. Smoothing = One Euro filter (adaptive: steady at rest, low lag
+  when moving), with sliders in the UI for tuning. Angles computed in 2D for now.
+- 2026-12-20: **Scope change (user):** the app is an input interface/API that replaces VR controllers and
+  emulates gamepads/Index controllers. No exercise logic in the app. Roadmap re-planned accordingly.
+- 2026-12-20: Output order (user): **gamepad first** (3.3 mapping layer → 4 uinput gamepad), VR controllers after.
 - 2026-12-20: Tentative plan for later: MoveNet (17 COCO keypoints) via `ort`, gamepad via `evdev` uinput.
