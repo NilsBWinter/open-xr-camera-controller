@@ -76,6 +76,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 | 4 | Output: virtual gamepad via Linux uinput (`evdev` crate), Xbox-style buttons + sticks (v0.5.0, PR #5) | done; browser test (controllertest.io) by user 2026-12-20: recognized, X fired |
 | 2c | **Hands with arms hanging down** (known limitation of 2b, user: mark for later): the hand beside the hip is often not found (presence ≈ 0–0.1 on one side, cluttered background). Ideas: record the model's crops in that pose and test against them; bigger/shifted crop for hanging arms; placement guide (8) checking background/lighting; depth camera | planned (later) |
 | 4a | Whole-body moves: jump (A), squat (X), step pulses on the left stick, jump lock + step lock (v0.6.0, PR #6) | done; user-tested with signal logs 2026-12-20; game test pending |
+| 4b | Menu buttons: Start = both arms raised, held 1 s (generic button hold time); Back still open. First real game test (Godot demo) 2026-12-20 found the corrupt-frame freeze (fixed v0.7.1) and the missing Start | done: v0.8.0 (`feature/start-gesture`), user-tested in the game |
 | 5 | Output: VR controllers (Valve Index style) via a SteamVR/OpenVR driver fed by the app over local IPC. Needs 3D hand position + orientation, hand open/closed (2b) for grip/trigger | planned |
 | 6 | Tracking-data API for other apps (e.g. OSC/UDP or WebSocket) | idea |
 | 7 | Mapping profiles (TOML) per game + mapping editor in the UI | planned |
@@ -142,7 +143,10 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   right/left arm out sideways (ArmOut on 0.9 / off 0.75) → RB/LB; **jump (shoulder rise on 0.25 / off 0.12) → A**;
   **squat (ShoulderHeight on 3.1 / off 3.25 shoulder widths) → X**; step sideways (BodyX −0.2..0.2, dead zone 0.25,
   recenter 0.8 s) → left stick X; lean (−0.25..0.25, dead zone 0.2) → right stick X; **hand closed → RT (right) / LT
-  (left), analog** (HandOpen 1.6 → 0 .. 1.0 → 1, dead zone 0.1; user chose analog over on/off, for a VR grip later).
+  (left), analog** (HandOpen 1.6 → 0 .. 1.0 → 1, dead zone 0.1; user chose analog over on/off, for a VR grip later);
+  **both arms raised (`BothArmsRaised` = min of both ArmRaise, on 60° / off 45°, hold 1 s) → Start**. Buttons have a
+  `hold` time (`ControlKind::Button { on, off, hold }`, `Mapper::active_for` tracks how long the condition is true;
+  output only after `hold`; a dropout past the grace restarts the hold). Y and B still fire while both arms go up.
   Raise and out are **geometrically exclusive**: above 45° elevation ArmOut ≤ cos 45° = 0.71, below its 0.75 off-threshold.
 - `src/gamepad.rs`: `VirtualGamepad` = uinput device "Open XR Camera Controller" with **Xbox 360 USB ids
   (045e:028e)** so games/SDL/Steam know the layout. Keys BTN_SOUTH/EAST/NORTH/WEST (A/B/X/Y), TL/TR, START/SELECT
@@ -280,8 +284,12 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   bar, 30 in a row = camera error) + a `catch_unwind` safety net around the whole capture loop (thread named `capture`)
   that shows any exit in red (`Shared::capture_error`) and clears mutex poison. **Rule: wrap every decode/FFI call that
   may unwind, and never let the capture thread end without a visible message.**
-- **Godot demo needs Start for restart:** the user's Godot test game waits at game over for Start (Godot button 6) or Enter;
-  quit is Back (button 4) or Escape. No body gesture maps to Start/Back yet (idea: both arms raised and held ~1 s).
+- **Games need Start/Back:** the user's Godot test game (`~/Documents/Godot_Projects/gamepad_3d_demo`) waits at game over
+  for Start (Godot button 6) or Enter; quit is Back (button 4) or Escape. Start = both arms raised, held 1 s (v0.8.0,
+  user-tested in the game: restart works). Back is still unmapped.
+- **First camera in the list fails to open:** index 0 is the 3D camera (eTronVideo), which errors with "Could not get device
+  property CameraFormat"; the user switches to the webcam by hand. Since v0.7.1 the error also goes to stderr. Idea: start
+  with the first camera that opens, or remember the last one.
 - **Hand landmarks at 640x480 work better than expected** (live test 2026-12-20): hand crops are only 50–100 camera px,
   yet fingers and fists are recognizable. Best with arms stretched to the side and when standing closer than full-body
   distance. Weak spots: arm hanging at the side (hand edge-on against dark clothes, presence 0.1–0.5), arm stretched
@@ -352,6 +360,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - 2026-12-20: Jump → A (standard jump button), right arm raise moved to Y. User wanted jump + step pulses.
 - 2026-12-20: Squat via shoulder height above the remembered floor; jump via shoulder rise gated by feet; jump
   lock (user idea) and step lock. All thresholds from logged user data (`OXR_SIGNAL_LOG`).
+- 2026-12-20: v0.8.0: Start = both arms raised and held 1 s (user-chosen gesture); generic button hold time.
 - 2026-12-20: v0.7.1 fix: corrupt MJPEG frames are skipped instead of silently ending capture (see gotchas).
 - 2026-12-20: Hands (2b): MediaPipe hand landmark model on pose-based crops at 640x480 (no higher resolution needed),
   MediaPipe-style landmark tracking, openness = fingertip distance / palm length → **analog** LT/RT (user choice).

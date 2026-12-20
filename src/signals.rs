@@ -32,6 +32,10 @@ pub enum Signal {
     /// 0 = horizontal, 90 = straight up. Above 45° `ArmOut` is below 0.71,
     /// so "arm raised" and "arm out" bindings can't both be active.
     ArmRaise(Side),
+    /// Both arms raised: the lower of the two [`Signal::ArmRaise`] angles in
+    /// degrees, so it is only high while *both* arms are up. For deliberate
+    /// two-arm gestures (Start).
+    BothArmsRaised,
     /// Horizontal position of the body center (hips, or shoulders if the hips
     /// aren't visible) in the frame: 0 = centered, ±1 = at the frame edge,
     /// + = toward the person's right. For stepping sideways.
@@ -86,6 +90,7 @@ impl Signal {
             Self::HandHeight(s) => format!("Hand height ({})", side(s)),
             Self::ArmOut(s) => format!("Arm out ({})", side(s)),
             Self::ArmRaise(s) => format!("Arm raise ({})", side(s)),
+            Self::BothArmsRaised => "Both arms raised".into(),
             Self::BodyX => "Body position X".into(),
             Self::HeadX => "Head position X".into(),
             Self::Jump => "Jump (feet off floor)".into(),
@@ -99,7 +104,7 @@ impl Signal {
     /// Unit suffix for display.
     pub fn unit(self) -> &'static str {
         match self {
-            Self::Angle(..) | Self::KneesAngle | Self::ArmRaise(_) => "°",
+            Self::Angle(..) | Self::KneesAngle | Self::ArmRaise(_) | Self::BothArmsRaised => "°",
             Self::ArmOut(_) | Self::BodyX | Self::HeadX | Self::Squat => "",
             Self::ShoulderHeight => " sw",
             Self::HandOpen(_) => " pl",
@@ -124,6 +129,11 @@ impl Signal {
             Self::ArmOut(side) => arm_direction(pose, side).map(|(out, _)| out),
             Self::ArmRaise(side) => {
                 arm_direction(pose, side).map(|(_, up)| up.clamp(-1.0, 1.0).asin().to_degrees())
+            }
+            Self::BothArmsRaised => {
+                let l = Self::ArmRaise(Side::Left).value(pose)?;
+                let r = Self::ArmRaise(Side::Right).value(pose)?;
+                Some(l.min(r))
             }
             Self::BodyX => {
                 let (x, _) = midpoint(pose, Joint::LeftHip, Joint::RightHip)
@@ -362,6 +372,20 @@ pub mod tests {
         // Wrist lost: falls back to the elbow direction.
         p.keypoints[Joint::LeftWrist as usize].score = 0.0;
         assert!(approx(Signal::ArmOut(Side::Left).value(&p), 1.0));
+    }
+
+    #[test]
+    fn both_arms_raised_needs_both_arms_up() {
+        let mut p = standing();
+        // Right arm straight up.
+        set(&mut p, Joint::RightElbow, 260.0, 50.0);
+        set(&mut p, Joint::RightWrist, 260.0, 0.0);
+        let one = Signal::BothArmsRaised.value(&p).unwrap();
+        assert!(one < -45.0, "one arm up: {one}");
+        set(&mut p, Joint::LeftElbow, 340.0, 50.0);
+        set(&mut p, Joint::LeftWrist, 340.0, 0.0);
+        let both = Signal::BothArmsRaised.value(&p).unwrap();
+        assert!(both > 80.0, "both arms up: {both}");
     }
 
     #[test]
