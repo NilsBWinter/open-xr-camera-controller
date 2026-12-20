@@ -76,7 +76,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 | 4 | Output: virtual gamepad via Linux uinput (`evdev` crate), Xbox-style buttons + sticks (v0.5.0, PR #5) | done; browser test (controllertest.io) by user 2026-12-20: recognized, X fired |
 | 2c | **Hands with arms hanging down** (known limitation of 2b, user: mark for later): the hand beside the hip is often not found (presence ≈ 0–0.1 on one side, cluttered background). Ideas: record the model's crops in that pose and test against them; bigger/shifted crop for hanging arms; placement guide (8) checking background/lighting; depth camera | planned (later) |
 | 4a | Whole-body moves: jump (A), squat (X), step pulses on the left stick, jump lock + step lock (v0.6.0, PR #6) | done; user-tested with signal logs 2026-12-20; game test pending |
-| 4b | Menu buttons: Start = both arms raised, held 1 s (generic button hold time); Back still open. First real game test (Godot demo) 2026-12-20 found the corrupt-frame freeze (fixed v0.7.1) and the missing Start | done: v0.8.0 (`feature/start-gesture`), user-tested in the game |
+| 4b | Menu buttons: Start = both arms raised, held 1 s (generic button hold time); Back = arms crossed at the chest, held 1 s. First real game test (Godot demo) 2026-12-20 found the corrupt-frame freeze (fixed v0.7.1) and the missing Start | done: Start v0.8.0 (`feature/start-gesture`, user-tested in the game), Back v0.9.0 (`feature/back-gesture`) |
 | 5 | Output: VR controllers (Valve Index style) via a SteamVR/OpenVR driver fed by the app over local IPC. Needs 3D hand position + orientation, hand open/closed (2b) for grip/trigger | planned |
 | 6 | Tracking-data API for other apps (e.g. OSC/UDP or WebSocket) | idea |
 | 7 | Mapping profiles (TOML) per game + mapping editor in the UI | planned |
@@ -144,7 +144,9 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   **squat (ShoulderHeight on 3.1 / off 3.25 shoulder widths) → X**; step sideways (BodyX −0.2..0.2, dead zone 0.25,
   recenter 0.8 s) → left stick X; lean (−0.25..0.25, dead zone 0.2) → right stick X; **hand closed → RT (right) / LT
   (left), analog** (HandOpen 1.6 → 0 .. 1.0 → 1, dead zone 0.1; user chose analog over on/off, for a VR grip later);
-  **both arms raised (`BothArmsRaised` = min of both ArmRaise, on 60° / off 45°, hold 1 s) → Start**. Buttons have a
+  **both arms raised (`BothArmsRaised` = min of both ArmRaise, on 60° / off 45°, hold 1 s) → Start**;
+  **arms crossed (`ArmsCrossed` = horizontal wrist gap in body units, on < 0.3 / off > 0.45, hold 1 s) → Back
+  (`Target::Select`, BTN_SELECT, labeled "Back")**. Buttons have a
   `hold` time (`ControlKind::Button { on, off, hold }`, `Mapper::active_for` tracks how long the condition is true;
   output only after `hold`; a dropout past the grace restarts the hold). Y and B still fire while both arms go up.
   Raise and out are **geometrically exclusive**: above 45° elevation ArmOut ≤ cos 45° = 0.71, below its 0.75 off-threshold.
@@ -286,7 +288,14 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   may unwind, and never let the capture thread end without a visible message.**
 - **Games need Start/Back:** the user's Godot test game (`~/Documents/Godot_Projects/gamepad_3d_demo`) waits at game over
   for Start (Godot button 6) or Enter; quit is Back (button 4) or Escape. Start = both arms raised, held 1 s (v0.8.0,
-  user-tested in the game: restart works). Back is still unmapped.
+  user-tested in the game: restart works). Back = arms crossed, held 1 s (v0.9.0).
+- **MoveNet labels wrists by image side, not by body side:** when the arms cross, "left wrist" stays the wrist on the
+  left of the image, so a "wrists swapped" test never fires. `ArmsCrossed` therefore uses the **wrist gap** (|lw.x − rw.x|
+  / body unit) while both wrists are in the chest band (−0.15..0.5 body units below the shoulder line; hands at the belly
+  measured 0.62–0.65, crossings 0.2–0.4). Wrists need score ≥ 0.2 (crossed wrists are partly hidden).
+- **Sitting at the desk gives false Back presses:** with the hands out of frame MoveNet guesses both wrists together at the
+  bottom edge (log back3.csv: 4 presses). Fix: `ArmsCrossed` also needs **both elbows and both hips visible (≥ 0.3)**;
+  real crossings had ≥ 0.34, the desk ≈ 0.1. Confirmed in a live run (no desk presses, every crossing fired).
 - **First camera in the list fails to open:** index 0 is the 3D camera (eTronVideo), which errors with "Could not get device
   property CameraFormat"; the user switches to the webcam by hand. Since v0.7.1 the error also goes to stderr. Idea: start
   with the first camera that opens, or remember the last one.
@@ -360,6 +369,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - 2026-12-20: Jump → A (standard jump button), right arm raise moved to Y. User wanted jump + step pulses.
 - 2026-12-20: Squat via shoulder height above the remembered floor; jump via shoulder rise gated by feet; jump
   lock (user idea) and step lock. All thresholds from logged user data (`OXR_SIGNAL_LOG`).
+- 2026-12-21: v0.9.0: Back = arms crossed at the chest, held 1 s (user-chosen gesture); wrist gap, not wrist swap.
 - 2026-12-20: v0.8.0: Start = both arms raised and held 1 s (user-chosen gesture); generic button hold time.
 - 2026-12-20: v0.7.1 fix: corrupt MJPEG frames are skipped instead of silently ending capture (see gotchas).
 - 2026-12-20: Hands (2b): MediaPipe hand landmark model on pose-based crops at 640x480 (no higher resolution needed),

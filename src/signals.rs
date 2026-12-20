@@ -14,6 +14,16 @@ use crate::pose::{Joint, Keypoint, MIN_SCORE, Pose};
 /// width, used when the hips are out of view (e.g. sitting at a desk).
 const TORSO_PER_SHOULDER_WIDTH: f32 = 1.4;
 
+/// Wrist height range for [`Signal::ArmsCrossed`], in body units below the
+/// shoulder line (hips are at ~1.0): chest, not belly. Logged: crossed arms
+/// 0.2–0.4, hands together at the belly 0.62–0.65.
+pub const CHEST_BAND: std::ops::RangeInclusive<f32> = -0.15..=0.5;
+/// Crossed forearms hide each other: MoveNet's wrist scores drop to
+/// ~0.25–0.35 (live log), so this signal accepts lower ones than [`MIN_SCORE`].
+///
+/// [`MIN_SCORE`]: crate::pose::MIN_SCORE
+pub const CROSSED_WRIST_SCORE: f32 = 0.2;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[allow(dead_code)] // signals not used by the default mapping stay available
 pub enum Signal {
@@ -36,6 +46,15 @@ pub enum Signal {
     /// degrees, so it is only high while *both* arms are up. For deliberate
     /// two-arm gestures (Start).
     BothArmsRaised,
+    /// Arms crossed in front of the chest: the horizontal gap between the
+    /// wrists in body units, available only while both wrists are at chest
+    /// height (see [`CHEST_BAND`]) with elbows and hips visible.
+    /// ~0.15–0.26 crossed, 0.7–0.9 arms hanging,
+    /// 1.2+ arms out. MoveNet labels wrists by image side, so crossed wrists
+    /// never appear swapped; they show up close together at the center with
+    /// low confidence (live log 2026-12-20). Hence the gap, and wrists count
+    /// from [`CROSSED_WRIST_SCORE`]. Hands folded at the chest read the same.
+    ArmsCrossed,
     /// Horizontal position of the body center (hips, or shoulders if the hips
     /// aren't visible) in the frame: 0 = centered, ±1 = at the frame edge,
     /// + = toward the person's right. For stepping sideways.
@@ -91,6 +110,7 @@ impl Signal {
             Self::ArmOut(s) => format!("Arm out ({})", side(s)),
             Self::ArmRaise(s) => format!("Arm raise ({})", side(s)),
             Self::BothArmsRaised => "Both arms raised".into(),
+            Self::ArmsCrossed => "Arms crossed".into(),
             Self::BodyX => "Body position X".into(),
             Self::HeadX => "Head position X".into(),
             Self::Jump => "Jump (feet off floor)".into(),
@@ -129,6 +149,31 @@ impl Signal {
             Self::ArmOut(side) => arm_direction(pose, side).map(|(out, _)| out),
             Self::ArmRaise(side) => {
                 arm_direction(pose, side).map(|(_, up)| up.clamp(-1.0, 1.0).asin().to_degrees())
+            }
+            Self::ArmsCrossed => {
+                let wrist = |j: Joint| {
+                    let k = pose.joint(j);
+                    (k.score >= CROSSED_WRIST_SCORE).then_some(k)
+                };
+                let (lw, rw) = (wrist(Joint::LeftWrist)?, wrist(Joint::RightWrist)?);
+                // A standing person in view: at the desk the hands are out of
+                // frame and MoveNet guesses them together at the bottom edge,
+                // which looked exactly like crossed arms (4 false presses in
+                // the live log). Elbows and hips were ≥ 0.34 in every real
+                // crossing, ~0.1 at the desk.
+                for j in [
+                    Joint::LeftElbow,
+                    Joint::RightElbow,
+                    Joint::LeftHip,
+                    Joint::RightHip,
+                ] {
+                    visible(pose, j)?;
+                }
+                let shoulders = midpoint(pose, Joint::LeftShoulder, Joint::RightShoulder)?;
+                let unit = body_unit(pose)?;
+                // Image y grows downward: + = below the shoulder line.
+                let at_chest = |w: Keypoint| CHEST_BAND.contains(&((w.y - shoulders.1) / unit));
+                (at_chest(lw) && at_chest(rw)).then(|| (lw.x - rw.x).abs() / unit)
             }
             Self::BothArmsRaised => {
                 let l = Self::ArmRaise(Side::Left).value(pose)?;
@@ -372,6 +417,29 @@ pub mod tests {
         // Wrist lost: falls back to the elbow direction.
         p.keypoints[Joint::LeftWrist as usize].score = 0.0;
         assert!(approx(Signal::ArmOut(Side::Left).value(&p), 1.0));
+    }
+
+    #[test]
+    fn arms_crossed_is_a_small_wrist_gap_at_chest_height() {
+        let mut p = standing();
+        // Arms hanging: wrists at hip height, outside the chest band.
+        assert_eq!(Signal::ArmsCrossed.value(&p), None);
+        // Forearms crossed at the chest: wrists close together, low scores.
+        set(&mut p, Joint::LeftElbow, 360.0, 160.0);
+        set(&mut p, Joint::RightElbow, 240.0, 160.0);
+        set(&mut p, Joint::LeftWrist, 308.0, 130.0);
+        set(&mut p, Joint::RightWrist, 292.0, 130.0);
+        p.keypoints[Joint::LeftWrist as usize].score = 0.25;
+        let gap = Signal::ArmsCrossed.value(&p).unwrap();
+        assert!((gap - 0.16).abs() < 1e-4, "gap {gap}");
+        // Sitting close to the camera: hips (and an elbow) not visible.
+        let mut desk = p.clone();
+        desk.keypoints[Joint::RightHip as usize].score = 0.07;
+        assert_eq!(Signal::ArmsCrossed.value(&desk), None);
+        // Hands together low in front of the belly: not at the chest.
+        set(&mut p, Joint::LeftWrist, 308.0, 185.0);
+        set(&mut p, Joint::RightWrist, 292.0, 185.0);
+        assert_eq!(Signal::ArmsCrossed.value(&p), None);
     }
 
     #[test]
