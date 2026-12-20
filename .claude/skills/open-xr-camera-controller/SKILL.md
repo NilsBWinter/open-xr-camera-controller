@@ -72,7 +72,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 | 2a | Performance pass for low-end hardware: ORT threads/spinning, bench tool | done: v0.2.1 (PR #2) |
 | 2b | Hand state: open vs. closed per hand (no fine finger tracking needed). Idea: crop around MoveNet wrists → small hand-landmark model (e.g. MediaPipe 21-point) → classify from finger geometry | planned (user requirement) |
 | 3.1+3.2 | One Euro keypoint smoothing (tunable in UI) + 2D joint angles (shoulder, elbow, hip, knee × L/R) in side panel and on image (v0.3.0, PR #3) | user-tested 2026-12-20: angles look right; default smoothing OK |
-| 3.3 | Generic input-mapping layer: pose → abstract controls (digital buttons with hysteresis, analog axes), defined as data, shown live. No exercise semantics | proposed, awaiting user decision |
+| 3.3 | Generic input-mapping layer: pose → abstract controls (digital buttons with hysteresis, analog axes), defined as data, shown live. No exercise semantics | next (user chose: gamepad first) |
 | 4 | Output: virtual gamepad via Linux uinput (`evdev` crate), Xbox-style buttons + sticks | planned |
 | 5 | Output: VR controllers (Valve Index style) via a SteamVR/OpenVR driver fed by the app over local IPC. Needs 3D hand position + orientation, hand open/closed (2b) for grip/trigger | planned |
 | 6 | Tracking-data API for other apps (e.g. OSC/UDP or WebSocket) | idea |
@@ -149,6 +149,9 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   (`crw------- root root`): step 4 needs a udev rule, e.g.
   `KERNEL=="uinput", GROUP="input", MODE="0660"` plus adding the user to `input`
   (or `TAG+="uaccess"`).
+- **VR hardware available:** Valve Index (older cabled model) with Lighthouse base stations, headset
+  and real Index controllers; SteamVR installed (Index needs to be connected first). SteamVR can also run
+  without a headset (null driver). The real controllers are the reference for comparing our emulated ones.
 - `v4l2-ctl` is not installed; probe formats with nokhwa's `compatible_camera_formats()` instead.
 
 ## Gotchas
@@ -201,4 +204,5 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   when moving), with sliders in the UI for tuning. Angles computed in 2D for now.
 - 2026-12-20: **Scope change (user):** the app is an input interface/API that replaces VR controllers and
   emulates gamepads/Index controllers. No exercise logic in the app. Roadmap re-planned accordingly.
+- 2026-12-20: Output order (user): **gamepad first** (3.3 mapping layer → 4 uinput gamepad), VR controllers after.
 - 2026-12-20: Tentative plan for later: MoveNet (17 COCO keypoints) via `ort`, gamepad via `evdev` uinput.
