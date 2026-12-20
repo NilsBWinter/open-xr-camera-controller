@@ -72,11 +72,12 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 | 2a | Performance pass for low-end hardware: ORT threads/spinning, bench tool | done: v0.2.1 (PR #2) |
 | 2b | Hand state: open vs. closed per hand (no fine finger tracking needed). Idea: crop around MoveNet wrists → small hand-landmark model (e.g. MediaPipe 21-point) → classify from finger geometry | planned (user requirement) |
 | 3.1+3.2 | One Euro keypoint smoothing (tunable in UI) + 2D joint angles (shoulder, elbow, hip, knee × L/R) in side panel and on image (v0.3.0, PR #3) | user-tested 2026-12-20: angles look right; default smoothing OK |
-| 3.3 | Generic input-mapping layer: pose → abstract controls (digital buttons with hysteresis, analog axes), defined as data, shown live. No exercise semantics | next (user chose: gamepad first) |
+| 3.3 | Generic input-mapping layer: body signals → controls (buttons with hysteresis, axes with range + dead zone), bindings as data, live Controls panel, sideways position + Set center (v0.4.0, PR #4) | user-tested 2026-12-20: arm gestures, position, panel OK |
 | 4 | Output: virtual gamepad via Linux uinput (`evdev` crate), Xbox-style buttons + sticks | planned |
 | 5 | Output: VR controllers (Valve Index style) via a SteamVR/OpenVR driver fed by the app over local IPC. Needs 3D hand position + orientation, hand open/closed (2b) for grip/trigger | planned |
 | 6 | Tracking-data API for other apps (e.g. OSC/UDP or WebSocket) | idea |
 | 7 | Mapping profiles (TOML) per game + mapping editor in the UI | planned |
+| 8 | **Placement guide / setup calibration:** help the person stand where tracking works well. Ideas: check that the needed joints are visible with a margin to the frame edges, body height in a good range (not too close/far), roughly centered; show live guidance on the video ("step back", "move left", target outline, green when good); optionally a short setup wizard that also sets the center (`Calibration`) and later per-person ranges | planned (user idea 2026-12-20) |
 
 ## Architecture
 
@@ -103,8 +104,40 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   middle joint in degrees (180 = straight), `None` if a joint is below `MIN_SCORE`.
   Shoulder = hip–shoulder–elbow (arm raise vs torso), hip = shoulder–hip–knee.
 - `pose::MIN_SCORE` (0.3) is the single visibility threshold used everywhere.
-- UI draws the skeleton with egui's painter over the image rect (joints with score < 0.3 hidden),
-  "Show skeleton" toggle, status bar shows inference ms.
+- `src/signals.rs`: `Signal` = generic continuous body measurements: `Angle(kind, side)`,
+  `KneesAngle` (avg), `HandHeight(side)` (+ = wrist above shoulder, not in the default mapping),
+  `ArmOut(side)` (arm direction vs torso: 1 = horizontal outward, 0 = down or straight up, < 0 = across the body),
+  `ArmRaise(side)` (arm elevation vs torso in degrees: −90 down, 0 horizontal, 90 up), `BodyX` / `HeadX`
+  (horizontal position in the frame, 0 = center, ±1 = frame edge; body = hip center, fallback shoulder center;
+  head = nose, fallback ears), `Lean` (+ = toward the person's right). `ArmOut`/`ArmRaise` share `arm_direction()`:
+  shoulder → **wrist**, falling back to shoulder → elbow when the wrist isn't tracked. Positions in **body units** =
+  torso length (shoulder center → hip center); if hips aren't visible, shoulder width × 1.4. Directional signs
+  follow the person's own right/up. `Pose.frame_width` is carried so frame-relative signals work.
+- `Calibration` (signals.rs): per-person adjustments applied by the mapper after `Signal::value`. Currently
+  `center_x` ("Set center" button: the player's current `BodyX` becomes neutral for `BodyX`/`HeadX`).
+  The UI owns it and pushes it into `Shared` each frame, like `SmoothingConfig`. A yellow line on the video marks the center.
+- `src/mapping.rs`: `Binding { signal, kind, target }`. `ControlKind::Button { on, off }` with hysteresis
+  (`on > off` → triggers on high values, `on < off` → on low values). `ControlKind::Axis { from, to,
+  bipolar, deadzone }` (`to < from` inverts, output rescaled after the dead zone). `Target` = Xbox-style
+  controls (A/B/X/Y, bumpers, Start/Select, D-pad, sticks −1..1, triggers 0..1). **Safety rule:** signal
+  missing for longer than `DROPOUT_GRACE` (0.25 s) → button released, axis neutral; shorter dropouts hold
+  the last output (prevents flicker from single low-confidence frames). `Mapper` runs on the capture thread (outputs must work
+  without the UI). The App owns `bindings` and passes a clone to `CameraWorker::start`. `Frame.controls` has
+  one `ControlState { signal, output }` per binding.
+- Default mapping (`default_bindings()`): right/left arm raised (ArmRaise on 60° / off 45°) → A/B;
+  right/left arm out sideways (ArmOut on 0.9 / off 0.75) → RB/LB; squat (KneesAngle on 130° / off 150°) → X;
+  step sideways (BodyX −0.4..0.4, dead zone 0.25) → left stick X; lean (−0.25..0.25, dead zone 0.2) → right
+  stick X; elbow bend (160°→60°) → LT/RT. Raise and out are **geometrically exclusive**: above 45° elevation
+  ArmOut ≤ cos 45° = 0.71, below its 0.75 off-threshold.
+- UI draws the skeleton with egui's painter over the image rect, clipped to it (joints with score < 0.3 hidden),
+  "Show skeleton" toggle, status bar shows inference ms. Side panel has a fixed width (380). The Controls grid
+  uses fixed-width cells (`fixed_width()` helper) and non-wrapping labels.
+- **Readout rate:** displayed numbers (control values, angles, positions) refresh every `READOUT_INTERVAL`
+  (150 ms, user-tuned: 33 ms is tiring, 250 ms felt slightly slow) from `readout_pose`/`readout_controls`. Lights, bars and
+  skeleton stay live at camera rate.
+- **Self-screenshots for debugging:** run with `OXR_SCREENSHOT_DIR=<dir>` and the app saves its own window
+  every 250 ms as `shot-NNNN.ppm` (max 400) via `ctx.request_screenshot`. Convert with Python PIL
+  (`python3 -I`, available) to PNG and view them; compare crops across shots to detect layout jitter.
 - Later stages (gestures, gamepad) should also run off the UI thread and publish
   results through the same shared-state pattern.
 
@@ -183,6 +216,21 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   True 3D angles need a depth camera (Orbbec). Never present these as clinical-grade measurements.
 - **Left/right** = the person's own side (MoveNet convention). Facing an unmirrored camera, the person's
   left appears on the image's right.
+- **Prefer direction-based signals over length-based ones.** Live test 2026-12-20: "hand out" measured as
+  horizontal wrist distance read 0.91–0.96 for the right arm but only 0.62–0.84 for the left. The user stood
+  off-center, so the camera saw the body at an angle and the left arm looked shorter. A direction (angle relative
+  to the torso) doesn't change when the body turns about the vertical axis. Lengths do.
+- **Wrist confidence is often only 0.25–0.6** at full-body distance (640x480, Lightning), so it hovers around
+  `MIN_SCORE`. Use the wrist when visible and fall back to the elbow. The mapper's dropout grace handles the rest.
+- **Gestures must not overlap.** Live test: a "raise hand" with the elbow out has a horizontal upper arm, so an
+  elbow-based "arm out" and a wrist-height "hand up" fired together. Define gestures on the same geometric quantity
+  (arm direction) with thresholds that can't both be met, and use the whole arm (shoulder → wrist).
+- **egui wraps text in narrow grid cells**, and wrapping changes with every digit, so rows jump ("flicker").
+  Padding numbers doesn't help. Give cells fixed widths and use non-wrapping/truncating labels.
+- **No external screenshots on GNOME Wayland:** no grim/scrot/import installed, and
+  `org.gnome.Shell.Screenshot` returns AccessDenied. Use the app's `OXR_SCREENSHOT_DIR` option instead.
+- Debugging technique that worked: a temporary env-var-gated `eprintln!` in the capture loop logging joint
+  coordinates/scores + signal values, a scripted movement sequence by the user, then parsing the log.
 - Gesture thresholds (step 3.3+) must use hysteresis (separate on/off thresholds) and operate on the
   smoothed pose.
 
@@ -205,4 +253,10 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - 2026-12-20: **Scope change (user):** the app is an input interface/API that replaces VR controllers and
   emulates gamepads/Index controllers. No exercise logic in the app. Roadmap re-planned accordingly.
 - 2026-12-20: Output order (user): **gamepad first** (3.3 mapping layer → 4 uinput gamepad), VR controllers after.
+- 2026-12-20: Mapping layer = signals (generic measurements) + bindings (data). Lost tracking releases everything.
+- 2026-12-20: User request: move the character sideways by body position → `BodyX`/`HeadX` signals + Set center
+  calibration; BodyX drives left stick X, Lean moved to right stick X.
+- 2026-12-20: A/B use `ArmRaise` (degrees) instead of `HandHeight`, to be exclusive with RB/LB.
+- 2026-12-20: UI numbers refresh at ~7 Hz (150 ms); inputs and indicators stay at camera rate.
+- 2026-12-20: Future feature (user): placement guide / setup calibration so the person stands where body tracking recognizes them well (roadmap #8).
 - 2026-12-20: Tentative plan for later: MoveNet (17 COCO keypoints) via `ort`, gamepad via `evdev` uinput.

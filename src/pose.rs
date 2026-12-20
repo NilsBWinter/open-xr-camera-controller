@@ -75,6 +75,8 @@ pub struct Keypoint {
 #[derive(Clone, Debug)]
 pub struct Pose {
     pub keypoints: [Keypoint; NUM_JOINTS],
+    /// Width of the frame the keypoints refer to, in pixels.
+    pub frame_width: f32,
 }
 
 impl Pose {
@@ -145,14 +147,21 @@ impl PoseEstimator {
         let tensor = TensorRef::from_array_view(([1, INPUT_SIZE, INPUT_SIZE, 3], &self.input[..]))?;
         let outputs = self.session.run(ort::inputs!["input" => tensor])?;
         let (_, out) = outputs["output_0"].try_extract_tensor::<f32>()?;
-        ensure!(out.len() == NUM_JOINTS * 3, "unexpected output size {}", out.len());
+        ensure!(
+            out.len() == NUM_JOINTS * 3,
+            "unexpected output size {}",
+            out.len()
+        );
 
         let mut keypoints = [Keypoint::default(); NUM_JOINTS];
         for (kp, &[ny, nx, score]) in keypoints.iter_mut().zip(out.as_chunks::<3>().0) {
             let (x, y) = letterbox.to_frame(nx, ny);
             *kp = Keypoint { x, y, score };
         }
-        Ok(Pose { keypoints })
+        Ok(Pose {
+            keypoints,
+            frame_width: width as f32,
+        })
     }
 }
 

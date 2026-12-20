@@ -1,5 +1,6 @@
 //! Webcam access: listing devices and capturing frames on a background thread.
-//! The same thread runs pose estimation and keypoint smoothing on every frame.
+//! The same thread runs pose estimation, keypoint smoothing and input mapping
+//! on every frame, so outputs keep working without the UI.
 
 use std::{
     sync::{
@@ -13,12 +14,15 @@ use std::{
 use anyhow::Result;
 
 use crate::{
+    mapping::{Binding, ControlState, Mapper},
     pose::{MODEL_PATH, Pose, PoseConfig, PoseEstimator},
+    signals::Calibration,
     smoothing::{PoseSmoother, SmoothingConfig},
 };
 use nokhwa::{
-    Camera, query,
+    Camera,
     pixel_format::RgbFormat,
+    query,
     utils::{
         ApiBackend, CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType,
         Resolution,
@@ -59,6 +63,8 @@ pub struct Frame {
     pub pose: Option<Pose>,
     /// Unfiltered model output, for comparison.
     pub raw_pose: Option<Pose>,
+    /// One state per binding, in binding order.
+    pub controls: Vec<ControlState>,
 }
 
 /// State shared between the capture thread and the UI.
@@ -75,6 +81,8 @@ pub struct Shared {
     pub pose_error: Option<String>,
     /// Smoothing parameters; the UI may change them at any time.
     pub smoothing: SmoothingConfig,
+    /// Per-person calibration; the UI may change it at any time.
+    pub calibration: Calibration,
 }
 
 /// Runs a capture loop on its own thread until dropped.
@@ -85,9 +93,13 @@ pub struct CameraWorker {
 }
 
 impl CameraWorker {
-    /// Starts capturing from `index`. `on_frame` is called after each new
-    /// frame (the UI uses it to request a repaint).
-    pub fn start(index: CameraIndex, on_frame: impl Fn() + Send + 'static) -> Self {
+    /// Starts capturing from `index`, evaluating `bindings` on every frame.
+    /// `on_frame` is called after each new frame (the UI uses it to request a repaint).
+    pub fn start(
+        index: CameraIndex,
+        bindings: Vec<Binding>,
+        on_frame: impl Fn() + Send + 'static,
+    ) -> Self {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -95,7 +107,7 @@ impl CameraWorker {
             let shared = shared.clone();
             let stop = stop.clone();
             std::thread::spawn(move || {
-                if let Err(e) = capture_loop(index, &shared, &stop, &on_frame) {
+                if let Err(e) = capture_loop(index, bindings, &shared, &stop, &on_frame) {
                     shared.lock().unwrap().status = format!("Camera error: {e}");
                     on_frame();
                 }
@@ -121,6 +133,7 @@ impl Drop for CameraWorker {
 
 fn capture_loop(
     index: CameraIndex,
+    bindings: Vec<Binding>,
     shared: &Mutex<Shared>,
     stop: &AtomicBool,
     on_frame: &dyn Fn(),
@@ -151,6 +164,7 @@ fn capture_loop(
     );
 
     let mut smoother = PoseSmoother::default();
+    let mut mapper = Mapper::new(bindings);
     let mut last_frame: Option<Instant> = None;
 
     let mut count = 0u32;
@@ -188,6 +202,7 @@ fn capture_loop(
             width,
             height,
             rgb: image.into_raw(),
+            controls: mapper.update(pose.as_ref(), dt, s.calibration).to_vec(),
             pose,
             raw_pose,
         });
