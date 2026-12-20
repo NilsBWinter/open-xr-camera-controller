@@ -64,6 +64,14 @@ pub enum Signal {
     /// Upper-body sideways lean: shoulder center relative to hip center, in
     /// body units (+ = leaning to the person's right). Needs visible hips.
     Lean,
+    /// How open a hand is, from the hand model: fingertip distance from the
+    /// wrist in palm lengths (~2 open, ~1 fist), see [`Hand::openness`]. Not
+    /// a pose signal: [`Signal::value`] returns `None`, the [`Mapper`]
+    /// evaluates it from the detected hands.
+    ///
+    /// [`Hand::openness`]: crate::hand::Hand::openness
+    /// [`Mapper`]: crate::mapping::Mapper
+    HandOpen(Side),
 }
 
 impl Signal {
@@ -84,6 +92,7 @@ impl Signal {
             Self::Squat => "Squat (hip/knee height)".into(),
             Self::ShoulderHeight => "Shoulder height".into(),
             Self::Lean => "Lean sideways".into(),
+            Self::HandOpen(s) => format!("Hand open ({})", side(s)),
         }
     }
 
@@ -93,6 +102,7 @@ impl Signal {
             Self::Angle(..) | Self::KneesAngle | Self::ArmRaise(_) => "°",
             Self::ArmOut(_) | Self::BodyX | Self::HeadX | Self::Squat => "",
             Self::ShoulderHeight => " sw",
+            Self::HandOpen(_) => " pl",
             _ => " bu",
         }
     }
@@ -127,7 +137,8 @@ impl Signal {
                 };
                 frame_x(pose, x)
             }
-            Self::Jump => None, // stateful: see `motion::FloorTracker`
+            Self::Jump => None,        // stateful: see `motion::FloorTracker`
+            Self::HandOpen(_) => None, // from the hand model, see `Mapper::update`
             Self::ShoulderHeight => {
                 let (l, r) = (
                     visible(pose, Joint::LeftShoulder)?,

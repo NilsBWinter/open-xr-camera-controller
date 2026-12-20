@@ -596,13 +596,18 @@ fn draw_hand(painter: &egui::Painter, hand: &Hand, rect: Rect, scale: f32) {
             Stroke::new(1.0, box_color),
         );
     }
-    // Label above the crop's top-left corner: presence and crop size in camera pixels.
+    // Label above the crop's top-left corner: presence, crop size in camera
+    // pixels and openness. The label isn't rate-limited like the side panel:
+    // it is a debug aid that moves with the hand anyway.
     let top = corners.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
     let left = corners.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
     painter.text(
         Pos2::new(left, top - 2.0),
         egui::Align2::LEFT_BOTTOM,
-        format!("{:.2}  {:.0}px", hand.presence, hand.roi.size),
+        match hand.openness().filter(|_| hand.found()) {
+            Some(o) => format!("{:.2}  {:.0}px  open {o:.1}", hand.presence, hand.roi.size),
+            None => format!("{:.2}  {:.0}px", hand.presence, hand.roi.size),
+        },
         egui::FontId::monospace(11.0),
         box_color,
     );

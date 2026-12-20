@@ -1,9 +1,11 @@
 //! Hand landmarks with the MediaPipe hand landmark model (ONNX Runtime).
 //!
-//! There is no palm detector: the hand crop comes from the pose. The forearm
-//! (elbow → wrist) gives the hand's position, size and direction, the same idea
-//! MediaPipe Holistic uses. The crop is rotated so the fingers point up, which is
-//! what the model expects.
+//! There is no palm detector: the first hand crop comes from the pose. The
+//! forearm (elbow → wrist) gives the hand's position, size and direction, the
+//! same idea MediaPipe Holistic uses. Once a hand is found, [`HandTracker`]
+//! takes the next crop from the hand's own landmarks (wrist → middle knuckle),
+//! which follows bent wrists and keeps the hand when the pose loses the wrist.
+//! Crops are rotated so the fingers point up, which is what the model expects.
 //!
 //! Model I/O (OpenCV Zoo `handpose_estimation_mediapipe_2023feb.onnx`, Apache-2.0):
 //! - input:  f32 `[1, 224, 224, 3]`, RGB 0..1
@@ -28,14 +30,12 @@ pub const MIN_PRESENCE: f32 = 0.5;
 /// Hand landmark indices (MediaPipe order).
 pub mod landmark {
     pub const WRIST: usize = 0;
-    pub const THUMB_TIP: usize = 4;
     pub const INDEX_MCP: usize = 5;
-    pub const INDEX_TIP: usize = 8;
     pub const MIDDLE_MCP: usize = 9;
-    pub const MIDDLE_TIP: usize = 12;
-    pub const RING_TIP: usize = 16;
     pub const PINKY_MCP: usize = 17;
-    pub const PINKY_TIP: usize = 20;
+    /// Tips of index, middle, ring and little finger (the thumb barely moves
+    /// when making a fist from the front, so it's left out).
+    pub const FINGER_TIPS: [usize; 4] = [8, 12, 16, 20];
 }
 
 /// Pairs of landmarks connected by a line, for drawing.
@@ -71,6 +71,17 @@ const CROP_PER_FOREARM: f32 = 1.3;
 const MIN_CROP_PER_TORSO: f32 = 0.45;
 /// How far past the wrist the crop center sits, in crop sizes.
 const CENTER_PAST_WRIST: f32 = 0.3;
+
+/// Landmark-based crop size in palm sizes. An open hand reaches ~2 palm
+/// lengths from the wrist; the margin absorbs movement between frames.
+const CROP_PER_PALM: f32 = 2.8;
+/// Landmark-based crop center, in palm sizes from the wrist toward the fingers.
+const CENTER_PER_PALM: f32 = 0.9;
+/// A tracked crop is dropped for the pose-based one when they disagree:
+/// centers further apart than this many pose-crop sizes...
+const MAX_TRACK_OFFSET: f32 = 1.0;
+/// ...or sizes differing by more than this factor (in either direction).
+const MAX_TRACK_SCALE: f32 = 2.5;
 
 /// A square, rotated region of the frame that should contain one hand.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -110,8 +121,43 @@ impl HandRoi {
         })
     }
 
+    /// The crop for the next frame, from a found hand's landmarks: oriented
+    /// wrist → middle knuckle and sized from the palm, so it doesn't change
+    /// size when the fingers close.
+    pub fn from_landmarks(landmarks: &[(f32, f32); NUM_LANDMARKS]) -> Option<Self> {
+        use landmark::*;
+        let wrist = landmarks[WRIST];
+        let (dx, dy) = (
+            landmarks[MIDDLE_MCP].0 - wrist.0,
+            landmarks[MIDDLE_MCP].1 - wrist.1,
+        );
+        let length = dx.hypot(dy);
+        let width = dist(landmarks[INDEX_MCP], landmarks[PINKY_MCP]);
+        // Palm size: its length, or its width when the hand points at the camera.
+        let palm = length.max(width * 1.2);
+        if length < 1.0 || palm < 2.0 {
+            return None;
+        }
+        let up = (dx / length, dy / length);
+        Some(Self {
+            center: (
+                wrist.0 + up.0 * palm * CENTER_PER_PALM,
+                wrist.1 + up.1 * palm * CENTER_PER_PALM,
+            ),
+            size: palm * CROP_PER_PALM,
+            up,
+        })
+    }
+
+    /// Whether this (tracked) crop still agrees with the pose-based one.
+    fn agrees_with(&self, pose_roi: &HandRoi) -> bool {
+        let ratio = self.size / pose_roi.size;
+        dist(self.center, pose_roi.center) <= pose_roi.size * MAX_TRACK_OFFSET
+            && (1.0 / MAX_TRACK_SCALE..=MAX_TRACK_SCALE).contains(&ratio)
+    }
+
     /// Crop coordinates (0..1, y down, fingers up) → frame pixels.
-    pub fn to_frame(&self, u: f32, v: f32) -> (f32, f32) {
+    pub fn to_frame(self, u: f32, v: f32) -> (f32, f32) {
         // Crop "right" is "up" turned 90° clockwise on screen; crop "down" is -up.
         let right = (-self.up.1, self.up.0);
         let (cu, cv) = ((u - 0.5) * self.size, (v - 0.5) * self.size);
@@ -163,6 +209,10 @@ impl HandRoi {
     }
 }
 
+fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
+    (a.0 - b.0).hypot(a.1 - b.1)
+}
+
 /// Shoulder mid → hip mid distance in pixels, if all four joints are visible.
 fn torso_length(pose: &Pose) -> Option<f32> {
     let mid = |a: Joint, b: Joint| {
@@ -190,6 +240,78 @@ impl Hand {
     /// Whether the model is confident enough that this is a hand.
     pub fn found(&self) -> bool {
         self.presence >= MIN_PRESENCE
+    }
+
+    /// How open the hand is: mean distance of the four fingertips from the
+    /// wrist, in palm lengths (wrist → middle knuckle). ~2 for an open hand,
+    /// ~1 or less for a fist. Distance-independent, and it works with the palm
+    /// or the back of the hand toward the camera. Fingers pointing at the
+    /// camera look short, so such an open hand reads as closed (2D limit).
+    pub fn openness(&self) -> Option<f32> {
+        use landmark::*;
+        let wrist = self.landmarks[WRIST];
+        let palm = dist(wrist, self.landmarks[MIDDLE_MCP]);
+        if palm < 1.0 {
+            return None;
+        }
+        let tips: f32 = FINGER_TIPS
+            .iter()
+            .map(|&t| dist(wrist, self.landmarks[t]))
+            .sum();
+        Some(tips / FINGER_TIPS.len() as f32 / palm)
+    }
+}
+
+/// Finds both hands every frame: tracks each hand from its last landmarks and
+/// falls back to the pose-based crop when the hand is lost.
+pub struct HandTracker {
+    estimator: HandEstimator,
+    /// Next crop per side (index: `Side as usize`), from the last found hand.
+    tracked: [Option<HandRoi>; 2],
+}
+
+impl HandTracker {
+    pub fn new(estimator: HandEstimator) -> Self {
+        Self {
+            estimator,
+            tracked: [None, None],
+        }
+    }
+
+    /// Runs the hand model for both sides. Returns the last attempt per side
+    /// (check [`Hand::found`]); sides without any crop are left out. At most
+    /// two model runs per side: tracked crop, then pose crop if that failed.
+    pub fn update(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgb: &[u8],
+        pose: &Pose,
+    ) -> Result<Vec<Hand>> {
+        let mut hands = Vec::with_capacity(2);
+        for side in [Side::Left, Side::Right] {
+            let i = side as usize;
+            let pose_roi = HandRoi::from_pose(pose, side);
+            let tracked = self.tracked[i]
+                .take()
+                .filter(|t| pose_roi.is_none_or(|p| t.agrees_with(&p)));
+            let mut hand = None;
+            if let Some(roi) = tracked {
+                hand = Some(self.estimator.estimate(width, height, rgb, side, roi)?);
+            }
+            if !hand.as_ref().is_some_and(Hand::found)
+                && let Some(roi) = pose_roi
+            {
+                hand = Some(self.estimator.estimate(width, height, rgb, side, roi)?);
+            }
+            if let Some(h) = hand {
+                if h.found() {
+                    self.tracked[i] = HandRoi::from_landmarks(&h.landmarks);
+                }
+                hands.push(h);
+            }
+        }
+        Ok(hands)
     }
 }
 
@@ -284,6 +406,69 @@ mod tests {
         assert!(close(roi.to_frame(0.0, 0.0), (90.0, 40.0)), "top-left");
         assert!(close(roi.to_frame(1.0, 1.0), (110.0, 60.0)), "bottom-right");
         assert!(close(roi.to_frame(0.5, 0.5), (100.0, 50.0)), "center");
+    }
+
+    /// A flat hand with the fingers pointing up on screen, wrist at (100, 100),
+    /// palm length 10 px. `curl` 0 = open (tips 20 px above the wrist), 1 = fist.
+    fn hand(curl: f32) -> Hand {
+        let mut lm = [(100.0, 100.0); NUM_LANDMARKS];
+        for (f, x) in [(5, 97.0), (9, 100.0), (13, 103.0), (17, 105.5)] {
+            lm[f] = (x, 90.0); // knuckles
+            let tip_y = 80.0 + curl * 12.0; // fist: tips back at y=92
+            lm[f + 3] = (x, tip_y);
+            lm[f + 1] = (x, (90.0 + tip_y) / 2.0 - curl * 3.0);
+            lm[f + 2] = (x, (90.0 + tip_y) / 2.0);
+        }
+        Hand {
+            side: Side::Right,
+            roi: HandRoi::from_landmarks(&lm).unwrap(),
+            landmarks: lm,
+            presence: 1.0,
+        }
+    }
+
+    #[test]
+    fn openness_separates_open_hand_and_fist() {
+        let open = hand(0.0).openness().unwrap();
+        let fist = hand(1.0).openness().unwrap();
+        assert!(open > 1.9, "open {open}");
+        assert!(fist < 1.0, "fist {fist}");
+    }
+
+    #[test]
+    fn landmark_crop_points_along_the_palm_and_ignores_curl() {
+        let open = hand(0.0).roi;
+        assert!(close(open.up, (0.0, -1.0)));
+        // Center above the wrist, toward the fingers.
+        assert!(open.center.1 < 100.0);
+        // Crop keeps its size when the hand closes.
+        assert!((hand(1.0).roi.size - open.size).abs() < 1e-3);
+        // Wrist and fingertips (2 palm lengths out) fit inside.
+        for y in [100.0, 80.0] {
+            assert!((open.center.1 - y).abs() < open.size / 2.0, "y={y} outside");
+        }
+    }
+
+    #[test]
+    fn tracked_crop_is_dropped_when_far_from_the_pose_crop() {
+        let pose = HandRoi {
+            center: (100.0, 100.0),
+            size: 40.0,
+            up: (0.0, -1.0),
+        };
+        let near = HandRoi {
+            center: (110.0, 95.0),
+            size: 35.0,
+            ..pose
+        };
+        assert!(near.agrees_with(&pose));
+        let far = HandRoi {
+            center: (200.0, 100.0),
+            ..near
+        };
+        assert!(!far.agrees_with(&pose));
+        let tiny = HandRoi { size: 10.0, ..near };
+        assert!(!tiny.agrees_with(&pose));
     }
 
     #[test]
