@@ -1,12 +1,13 @@
+mod angles;
 mod camera;
 mod pose;
+mod smoothing;
 
+use angles::{AngleKind, Side};
 use camera::{CameraDevice, CameraWorker, list_cameras};
-use eframe::egui::{self, Color32, Pos2, Rect, Stroke};
-use pose::{BONES, Pose};
-
-/// Joints below this confidence are treated as not visible.
-const MIN_SCORE: f32 = 0.3;
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke};
+use pose::{BONES, MIN_SCORE, Pose};
+use smoothing::SmoothingConfig;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -32,9 +33,15 @@ struct App {
     texture: Option<egui::TextureHandle>,
     /// Size of the frame in `texture`, in pixels.
     frame_size: egui::Vec2,
-    /// Pose detected in the frame currently shown.
+    /// Smoothed and raw pose of the frame currently shown.
     pose: Option<Pose>,
+    raw_pose: Option<Pose>,
     show_skeleton: bool,
+    show_angles: bool,
+    /// Draw the unfiltered model output instead of the smoothed pose.
+    show_raw: bool,
+    /// Owned by the UI and pushed to the worker, so it survives camera switches.
+    smoothing: SmoothingConfig,
     error: Option<String>,
 }
 
@@ -48,7 +55,11 @@ impl App {
             texture: None,
             frame_size: egui::Vec2::ZERO,
             pose: None,
+            raw_pose: None,
             show_skeleton: true,
+            show_angles: true,
+            show_raw: false,
+            smoothing: SmoothingConfig::default(),
             error: None,
         };
         app.refresh_devices();
@@ -81,6 +92,7 @@ impl App {
         self.worker = None;
         self.texture = None;
         self.pose = None;
+        self.raw_pose = None;
         let ctx = self.ctx.clone();
         self.worker = Some(CameraWorker::start(device.index.clone(), move || {
             ctx.request_repaint()
@@ -91,11 +103,16 @@ impl App {
     /// Moves the newest captured frame (if any) into the GPU texture.
     fn upload_latest_frame(&mut self) {
         let Some(worker) = &self.worker else { return };
-        let Some(frame) = worker.shared.lock().unwrap().latest.take() else {
+        let Some(frame) = ({
+            let mut s = worker.shared.lock().unwrap();
+            s.smoothing = self.smoothing;
+            s.latest.take()
+        }) else {
             return;
         };
         self.frame_size = egui::vec2(frame.width as f32, frame.height as f32);
         self.pose = frame.pose;
+        self.raw_pose = frame.raw_pose;
         let image = egui::ColorImage::from_rgb(
             [frame.width as usize, frame.height as usize],
             &frame.rgb,
@@ -166,6 +183,10 @@ impl eframe::App for App {
             }
         });
 
+        egui::Panel::right("measurements")
+            .resizable(false)
+            .show(ui, |ui| self.measurements_panel(ui));
+
         egui::CentralPanel::default().show(ui, |ui| match &self.texture {
             Some(t) => {
                 // Scale the image to fit the panel while keeping its aspect ratio.
@@ -173,16 +194,92 @@ impl eframe::App for App {
                 let scale = (area.width() / self.frame_size.x).min(area.height() / self.frame_size.y);
                 let rect = Rect::from_center_size(area.center(), self.frame_size * scale);
                 egui::Image::new(t).paint_at(ui, rect);
-                if self.show_skeleton
-                    && let Some(pose) = &self.pose
-                {
-                    draw_skeleton(ui.painter(), pose, rect, scale);
+                let pose = if self.show_raw { &self.raw_pose } else { &self.pose };
+                if let Some(pose) = pose {
+                    if self.show_skeleton {
+                        draw_skeleton(ui.painter(), pose, rect, scale);
+                    }
+                    if self.show_angles {
+                        draw_angle_labels(ui.painter(), pose, rect, scale);
+                    }
                 }
             }
             None => {
                 ui.centered_and_justified(|ui| ui.label("Waiting for camera…"));
             }
         });
+    }
+}
+
+impl App {
+    fn measurements_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Joint angles");
+        ui.label("2D, in the image plane · 180° = straight");
+        ui.add_space(4.0);
+        egui::Grid::new("angles")
+            .num_columns(3)
+            .striped(true)
+            .min_col_width(60.0)
+            .show(ui, |ui| {
+                ui.strong("");
+                ui.strong("Left");
+                ui.strong("Right");
+                ui.end_row();
+                for kind in AngleKind::ALL {
+                    ui.label(kind.name());
+                    for side in [Side::Left, Side::Right] {
+                        let text = self
+                            .pose
+                            .as_ref()
+                            .and_then(|p| kind.measure(side, p))
+                            .map_or("–".to_string(), |a| format!("{a:.0}°"));
+                        ui.monospace(text);
+                    }
+                    ui.end_row();
+                }
+            });
+        ui.label("Left/right = the person's own side.");
+        ui.checkbox(&mut self.show_angles, "Show angles on image");
+
+        ui.add_space(12.0);
+        ui.heading("Smoothing");
+        ui.checkbox(&mut self.show_raw, "Show raw (unsmoothed) pose");
+        ui.add(
+            egui::Slider::new(&mut self.smoothing.min_cutoff, 0.05..=10.0)
+                .logarithmic(true)
+                .text("min cutoff (Hz)"),
+        )
+        .on_hover_text("Smoothing at rest. Lower = steadier, but slower to settle.");
+        ui.add(egui::Slider::new(&mut self.smoothing.beta, 0.0..=50.0).text("beta"))
+            .on_hover_text("Responsiveness to fast moves. Higher = less lag, more jitter while moving.");
+        if ui.button("Reset to defaults").clicked() {
+            self.smoothing = SmoothingConfig::default();
+        }
+    }
+}
+
+/// Writes each visible joint angle next to its vertex joint.
+fn draw_angle_labels(painter: &egui::Painter, pose: &Pose, rect: Rect, scale: f32) {
+    for kind in AngleKind::ALL {
+        for side in [Side::Left, Side::Right] {
+            let Some(angle) = kind.measure(side, pose) else {
+                continue;
+            };
+            let vertex = pose.joint(kind.joints(side).1);
+            let pos = Pos2::new(rect.min.x + vertex.x * scale, rect.min.y + vertex.y * scale);
+            // The person's left is on the image's right (camera faces them).
+            let (offset, align) = match side {
+                Side::Left => (egui::vec2(8.0, 0.0), Align2::LEFT_CENTER),
+                Side::Right => (egui::vec2(-8.0, 0.0), Align2::RIGHT_CENTER),
+            };
+            let text = format!("{angle:.0}°");
+            let font = FontId::proportional(14.0);
+            // Dark outline for readability on any background.
+            for d in [egui::vec2(1.0, 1.0), egui::vec2(-1.0, -1.0)] {
+                painter.text(pos + offset + d, align, &text, font.clone(), Color32::BLACK);
+            }
+            painter.text(pos + offset, align, text, font, Color32::YELLOW);
+        }
     }
 }
 

@@ -13,6 +13,9 @@ use ort::{environment::Environment, session::Session, value::TensorRef};
 pub const MODEL_PATH: &str = "models/movenet-lightning.onnx";
 const INPUT_SIZE: usize = 192;
 
+/// Joints below this confidence are treated as not visible.
+pub const MIN_SCORE: f32 = 0.3;
+
 /// The 17 COCO keypoints, in MoveNet's output order.
 #[allow(dead_code)] // variants are used by index; named ones come in handy for gestures
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,9 +148,9 @@ impl PoseEstimator {
         ensure!(out.len() == NUM_JOINTS * 3, "unexpected output size {}", out.len());
 
         let mut keypoints = [Keypoint::default(); NUM_JOINTS];
-        for (kp, v) in keypoints.iter_mut().zip(out.chunks_exact(3)) {
-            let (x, y) = letterbox.to_frame(v[1], v[0]);
-            *kp = Keypoint { x, y, score: v[2] };
+        for (kp, &[ny, nx, score]) in keypoints.iter_mut().zip(out.as_chunks::<3>().0) {
+            let (x, y) = letterbox.to_frame(nx, ny);
+            *kp = Keypoint { x, y, score };
         }
         Ok(Pose { keypoints })
     }
@@ -201,10 +204,10 @@ impl Letterbox {
                 let tx = (fx - x0 as f32).clamp(0.0, 1.0);
                 let ty = (fy - y0 as f32).clamp(0.0, 1.0);
                 let px = |x: usize, y: usize, c: usize| rgb[(y * w + x) * 3 + c] as f32;
-                for c in 0..3 {
+                for (c, value) in out.iter_mut().enumerate() {
                     let top = px(x0, y0, c) * (1.0 - tx) + px(x1, y0, c) * tx;
                     let bottom = px(x0, y1, c) * (1.0 - tx) + px(x1, y1, c) * tx;
-                    out[c] = (top * (1.0 - ty) + bottom * ty).round() as i32;
+                    *value = (top * (1.0 - ty) + bottom * ty).round() as i32;
                 }
             }
         }

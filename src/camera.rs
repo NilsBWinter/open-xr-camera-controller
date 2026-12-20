@@ -1,5 +1,5 @@
 //! Webcam access: listing devices and capturing frames on a background thread.
-//! The same thread runs pose estimation on every frame.
+//! The same thread runs pose estimation and keypoint smoothing on every frame.
 
 use std::{
     sync::{
@@ -12,7 +12,10 @@ use std::{
 
 use anyhow::Result;
 
-use crate::pose::{MODEL_PATH, Pose, PoseConfig, PoseEstimator};
+use crate::{
+    pose::{MODEL_PATH, Pose, PoseConfig, PoseEstimator},
+    smoothing::{PoseSmoother, SmoothingConfig},
+};
 use nokhwa::{
     Camera, query,
     pixel_format::RgbFormat,
@@ -52,7 +55,10 @@ pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub rgb: Vec<u8>,
+    /// Smoothed pose: use this one for display and measurements.
     pub pose: Option<Pose>,
+    /// Unfiltered model output, for comparison.
+    pub raw_pose: Option<Pose>,
 }
 
 /// State shared between the capture thread and the UI.
@@ -67,6 +73,8 @@ pub struct Shared {
     pub inference_ms: f32,
     /// Why pose estimation is unavailable, if it is.
     pub pose_error: Option<String>,
+    /// Smoothing parameters; the UI may change them at any time.
+    pub smoothing: SmoothingConfig,
 }
 
 /// Runs a capture loop on its own thread until dropped.
@@ -142,10 +150,16 @@ fn capture_loop(
         fmt.frame_rate()
     );
 
+    let mut smoother = PoseSmoother::default();
+    let mut last_frame: Option<Instant> = None;
+
     let mut count = 0u32;
     let mut window = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         let image = camera.frame()?.decode_image::<RgbFormat>()?;
+        let now = Instant::now();
+        let dt = last_frame.map_or(0.0, |t| (now - t).as_secs_f32());
+        last_frame = Some(now);
         let (width, height) = image.dimensions();
         count += 1;
 
@@ -156,7 +170,7 @@ fn capture_loop(
         let inference_ms = started.elapsed().as_secs_f32() * 1000.0;
 
         let mut s = shared.lock().unwrap();
-        let pose = match pose {
+        let raw_pose = match pose {
             Some(Ok(p)) => {
                 s.inference_ms = inference_ms;
                 Some(p)
@@ -167,11 +181,15 @@ fn capture_loop(
             }
             None => None,
         };
+        let pose = raw_pose
+            .as_ref()
+            .map(|p| smoother.smooth(p, dt, height as f32, s.smoothing));
         s.latest = Some(Frame {
             width,
             height,
             rgb: image.into_raw(),
             pose,
+            raw_pose,
         });
         let elapsed = window.elapsed().as_secs_f32();
         if elapsed >= 1.0 {

@@ -62,10 +62,12 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 | # | Step | Status |
 |---|------|--------|
 | 1 | UI window that shows the live webcam picture, with a camera picker | done: v0.1.0 (2026-12-20) |
-| 2 | Pose estimation: MoveNet Lightning (ONNX via `ort`) + skeleton overlay in the UI | v0.2.0, PR #1 |
-| 2a | Performance pass for low-end hardware: ORT threads/spinning, bench tool (v0.2.1, `feature/performance`) | built |
+| 2 | Pose estimation: MoveNet Lightning (ONNX via `ort`) + skeleton overlay in the UI | done: v0.2.0 (PR #1) |
+| 2a | Performance pass for low-end hardware: ORT threads/spinning, bench tool | done: v0.2.1 (PR #2) |
 | 2b | Hand state: open vs. closed per hand (no fine finger tracking needed). Idea: crop around MoveNet wrists → small hand-landmark model (e.g. MediaPipe 21-point) → classify from finger geometry | planned (user requirement) |
-| 3 | Gesture detection from keypoints (hand raised, lean, squat, jump, …) with smoothing/debounce | planned |
+| 3.1+3.2 | One Euro keypoint smoothing (tunable in UI) + 2D joint angles (shoulder, elbow, hip, knee × L/R) in side panel and on image (v0.3.0, `feature/joint-angles`) | built, awaiting user test |
+| 3.3 | First gestures/exercise states from angles + positions (arm raised, squat, …) with hysteresis; per-person calibratable thresholds | next |
+| 3.4 | Exercise metrics: repetition counting, range of motion (min/max angle) per exercise | planned |
 | 4 | Virtual gamepad via Linux uinput (`evdev` crate), Xbox-style buttons + sticks | planned |
 | 5 | Mapping config (TOML) + editing the gesture→button mapping in the UI | planned |
 
@@ -85,6 +87,15 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - Pose runs on the capture thread right after decoding, and the `Pose` travels inside `Frame`
   so overlay and image always match. If the model fails to load, video still works and
   `Shared.pose_error` is shown in the status bar.
+- `src/smoothing.rs`: `PoseSmoother` = One Euro filter per joint and axis, on coordinates normalized
+  by frame height (resolution-independent). Joints below `MIN_SCORE` reset their filter (no dragging
+  toward garbage). dt outside 1 ms..0.5 s restarts all filters. Defaults `min_cutoff = 1.0 Hz`, `beta = 5.0`.
+  The UI owns the `SmoothingConfig` and pushes it into `Shared` each frame (survives camera switches).
+  `Frame` carries `pose` (smoothed: use for everything) and `raw_pose` (debug comparison only).
+- `src/angles.rs`: `AngleKind::{Shoulder, Elbow, Hip, Knee}` × `Side::{Left, Right}`, angle at the
+  middle joint in degrees (180 = straight), `None` if a joint is below `MIN_SCORE`.
+  Shoulder = hip–shoulder–elbow (arm raise vs torso), hip = shoulder–hip–knee.
+- `pose::MIN_SCORE` (0.3) is the single visibility threshold used everywhere.
 - UI draws the skeleton with egui's painter over the image rect (joints with score < 0.3 hidden),
   "Show skeleton" toggle, status bar shows inference ms.
 - Later stages (gestures, gamepad) should also run off the UI thread and publish
@@ -154,8 +165,13 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - **Stereo 3D camera + MoveNet:** the 1920x960 frame shows the scene twice side by side, but
   MoveNet SinglePose expects one person. Use the PC-LM1E camera for tracking. Open idea: crop
   one eye (left half) of the stereo camera, later use both halves for depth.
-- Keypoints jitter frame to frame. Gesture detection (step 3) should smooth them (e.g. a One Euro
-  filter or EMA) and use hysteresis/debounce on thresholds.
+- **Angles are 2D (image plane).** Movement toward/away from the camera foreshortens them, e.g. an arm
+  raised forward reads wrong from the front. Each exercise needs a defined camera view (frontal vs. side-on).
+  True 3D angles need a depth camera (Orbbec). Never present these as clinical-grade measurements.
+- **Left/right** = the person's own side (MoveNet convention). Facing an unmirrored camera, the person's
+  left appears on the image's right.
+- Gesture thresholds (step 3.3+) must use hysteresis (separate on/off thresholds) and operate on the
+  smoothed pose.
 
 ## Decision log
 
@@ -171,4 +187,6 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - 2026-12-20: Git: finished features are pushed to their feature branch + PR to `main`; never push to `main`.
 - 2026-12-20: Perf pass: ORT limited to 2 threads, spinning off (from ~560% to ~35% CPU). Bench tool added.
 - 2026-12-20: GitHub `main` requires signed commits → SSH commit signing configured repo-locally.
+- 2026-12-20: Step 3 split into small parts. Smoothing = One Euro filter (adaptive: steady at rest, low lag
+  when moving), with sliders in the UI for tuning. Angles computed in 2D for now.
 - 2026-12-20: Tentative plan for later: MoveNet (17 COCO keypoints) via `ort`, gamepad via `evdev` uinput.
