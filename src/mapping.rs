@@ -11,6 +11,7 @@
 //! low-confidence frame) hold the last output to avoid flicker.
 
 use crate::angles::Side;
+use crate::hand::Hand;
 use crate::motion::FloorTracker;
 use crate::pose::Pose;
 use crate::signals::{Calibration, Signal};
@@ -193,8 +194,33 @@ pub fn default_bindings() -> Vec<Binding> {
             },
             target: Target::RightStickX,
         },
-        // Triggers are intentionally unmapped: elbow bend fired them during
-        // every arm gesture (live test 2026-12-20). Planned: hand closed (step 2b).
+        // Closing a hand pulls its trigger, analog: half-closed = half
+        // pressed (a grip for VR later). Logged 2026-12-20: fist 0.7–1.0,
+        // open 1.7–2.4, but open hands dip to 1.5–1.7 at times; 1.6 plus the
+        // dead zone keeps those at 0. (Elbow bend was tried first and fired
+        // during every arm gesture.)
+        Binding {
+            signal: Signal::HandOpen(Side::Right),
+            kind: Axis {
+                from: 1.6,
+                to: 1.0,
+                bipolar: false,
+                deadzone: 0.1,
+                recenter: 0.0,
+            },
+            target: Target::RightTrigger,
+        },
+        Binding {
+            signal: Signal::HandOpen(Side::Left),
+            kind: Axis {
+                from: 1.6,
+                to: 1.0,
+                bipolar: false,
+                deadzone: 0.1,
+                recenter: 0.0,
+            },
+            target: Target::LeftTrigger,
+        },
     ]
 }
 
@@ -234,9 +260,15 @@ impl Mapper {
         &self.floor
     }
 
-    /// Updates all controls from `pose` (`None` = nobody detected). `dt` is
-    /// the time since the previous update in seconds.
-    pub fn update(&mut self, pose: Option<&Pose>, dt: f32, cal: Calibration) -> &[ControlState] {
+    /// Updates all controls from `pose` (`None` = nobody detected) and the
+    /// hand model results. `dt` is the time since the previous update in seconds.
+    pub fn update(
+        &mut self,
+        pose: Option<&Pose>,
+        hands: &[Hand],
+        dt: f32,
+        cal: Calibration,
+    ) -> &[ControlState] {
         self.floor.update(pose, dt);
         let floor = &self.floor;
         let iter = self
@@ -246,13 +278,18 @@ impl Mapper {
             .zip(&mut self.missing_for)
             .zip(&mut self.neutral);
         for (((binding, state), missing_for), neutral) in iter {
-            let signal = pose
-                .and_then(|p| match binding.signal {
+            let signal = match binding.signal {
+                Signal::HandOpen(side) => hands
+                    .iter()
+                    .find(|h| h.side == side && h.found())
+                    .and_then(Hand::openness),
+                s => pose.and_then(|p| match s {
                     Signal::Jump => floor.jump(p),
                     Signal::ShoulderHeight => floor.shoulder_height(p),
                     s => s.value(p),
-                })
-                .map(|v| cal.apply(binding.signal, v));
+                }),
+            }
+            .map(|v| cal.apply(binding.signal, v));
             if signal.is_some() {
                 *missing_for = 0.0;
             } else {
@@ -377,7 +414,9 @@ mod tests {
     fn run(m: &mut Mapper, heights: &[f32]) -> Vec<f32> {
         heights
             .iter()
-            .map(|&h| m.update(Some(&with_hand_height(h)), DT, Calibration::default())[0].output)
+            .map(|&h| {
+                m.update(Some(&with_hand_height(h)), &[], DT, Calibration::default())[0].output
+            })
             .collect()
     }
 
@@ -410,7 +449,7 @@ mod tests {
         p.keypoints[Joint::RightWrist as usize].score = 0.0;
         for _ in 0..5 {
             assert_eq!(
-                m.update(Some(&p), DT, Calibration::default())[0].output,
+                m.update(Some(&p), &[], DT, Calibration::default())[0].output,
                 1.0
             );
         }
@@ -419,7 +458,7 @@ mod tests {
         // Nobody detected for longer than the grace period: released.
         let frames = (DROPOUT_GRACE / DT) as usize + 2;
         let last = (0..frames)
-            .map(|_| m.update(None, DT, Calibration::default())[0].output)
+            .map(|_| m.update(None, &[], DT, Calibration::default())[0].output)
             .last();
         assert_eq!(last, Some(0.0));
     }
@@ -442,7 +481,7 @@ mod tests {
         let mut run = |p: &Pose, secs: f32| {
             let mut out = 0.0;
             for _ in 0..(secs / DT) as usize {
-                out = m.update(Some(p), DT, cal)[0].output;
+                out = m.update(Some(p), &[], DT, cal)[0].output;
             }
             out
         };
@@ -483,25 +522,25 @@ mod tests {
         // Hand raised and held the whole time.
         let mut p = with_hand_height(1.0);
         for _ in 0..30 {
-            m.update(Some(&p), DT, cal);
+            m.update(Some(&p), &[], DT, cal);
         }
-        assert_eq!(m.update(Some(&p), DT, cal)[1].output, 1.0);
+        assert_eq!(m.update(Some(&p), &[], DT, cal)[1].output, 1.0);
         // Jump: whole body 30 px up.
         for kp in &mut p.keypoints {
             kp.y -= 30.0;
         }
-        let out = m.update(Some(&p), DT, cal).to_vec();
+        let out = m.update(Some(&p), &[], DT, cal).to_vec();
         assert_eq!((out[0].output, out[1].output), (1.0, 0.0));
         // Landed: still locked right after landing...
         for kp in &mut p.keypoints {
             kp.y += 30.0;
         }
-        assert_eq!(m.update(Some(&p), DT, cal)[1].output, 0.0);
+        assert_eq!(m.update(Some(&p), &[], DT, cal)[1].output, 0.0);
         // ...and a held gesture comes back after the lock.
         for _ in 0..(JUMP_LOCK / DT) as usize + 2 {
-            m.update(Some(&p), DT, cal);
+            m.update(Some(&p), &[], DT, cal);
         }
-        assert_eq!(m.update(Some(&p), DT, cal)[1].output, 1.0);
+        assert_eq!(m.update(Some(&p), &[], DT, cal)[1].output, 1.0);
     }
 
     #[test]

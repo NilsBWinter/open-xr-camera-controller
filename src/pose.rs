@@ -139,6 +139,11 @@ impl PoseEstimator {
         })
     }
 
+    /// The ONNX Runtime environment, for loading further models into it.
+    pub fn env(&self) -> &Environment {
+        &self._env
+    }
+
     /// Runs the model on an RGB frame and returns keypoints in frame pixels.
     pub fn estimate(&mut self, width: u32, height: u32, rgb: &[u8]) -> Result<Pose> {
         let letterbox = Letterbox::new(width, height);

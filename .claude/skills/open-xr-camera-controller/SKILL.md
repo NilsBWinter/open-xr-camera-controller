@@ -70,11 +70,12 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 | 1 | UI window that shows the live webcam picture, with a camera picker | done: v0.1.0 (2026-12-20) |
 | 2 | Pose estimation: MoveNet Lightning (ONNX via `ort`) + skeleton overlay in the UI | done: v0.2.0 (PR #1) |
 | 2a | Performance pass for low-end hardware: ORT threads/spinning, bench tool | done: v0.2.1 (PR #2) |
-| 2b | Hand state: open vs. closed per hand (no fine finger tracking needed). Idea: crop around MoveNet wrists → small hand-landmark model (e.g. MediaPipe 21-point) → classify from finger geometry | planned (user requirement) |
+| 2b | Hand state: open vs. closed per hand (no fine finger tracking needed). Idea: crop around MoveNet wrists → small hand-landmark model (e.g. MediaPipe 21-point) → classify from finger geometry | done: v0.7.0 (`feature/hand-state`): MediaPipe hand landmarks + tracking, `HandOpen` → analog LT/RT; user-tested 2026-12-20. Open: 2c |
 | 3.1+3.2 | One Euro keypoint smoothing (tunable in UI) + 2D joint angles (shoulder, elbow, hip, knee × L/R) in side panel and on image (v0.3.0, PR #3) | user-tested 2026-12-20: angles look right; default smoothing OK |
 | 3.3 | Generic input-mapping layer: body signals → controls (buttons with hysteresis, axes with range + dead zone), bindings as data, live Controls panel, sideways position + Set center (v0.4.0, PR #4) | user-tested 2026-12-20: arm gestures, position, panel OK |
 | 4 | Output: virtual gamepad via Linux uinput (`evdev` crate), Xbox-style buttons + sticks (v0.5.0, PR #5) | done; browser test (controllertest.io) by user 2026-12-20: recognized, X fired |
-| 4a | Whole-body moves: jump (A), squat (X), step pulses on the left stick, jump lock + step lock (v0.6.0, `feature/jump`) | user-tested with signal logs 2026-12-20; game test pending |
+| 2c | **Hands with arms hanging down** (known limitation of 2b, user: mark for later): the hand beside the hip is often not found (presence ≈ 0–0.1 on one side, cluttered background). Ideas: record the model's crops in that pose and test against them; bigger/shifted crop for hanging arms; placement guide (8) checking background/lighting; depth camera | planned (later) |
+| 4a | Whole-body moves: jump (A), squat (X), step pulses on the left stick, jump lock + step lock (v0.6.0, PR #6) | done; user-tested with signal logs 2026-12-20; game test pending |
 | 5 | Output: VR controllers (Valve Index style) via a SteamVR/OpenVR driver fed by the app over local IPC. Needs 3D hand position + orientation, hand open/closed (2b) for grip/trigger | planned |
 | 6 | Tracking-data API for other apps (e.g. OSC/UDP or WebSocket) | idea |
 | 7 | Mapping profiles (TOML) per game + mapping editor in the UI | planned |
@@ -140,7 +141,8 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - Default mapping (`default_bindings()`): right arm raised (ArmRaise on 60° / off 45°) → **Y**, left → B;
   right/left arm out sideways (ArmOut on 0.9 / off 0.75) → RB/LB; **jump (shoulder rise on 0.25 / off 0.12) → A**;
   **squat (ShoulderHeight on 3.1 / off 3.25 shoulder widths) → X**; step sideways (BodyX −0.2..0.2, dead zone 0.25,
-  recenter 0.8 s) → left stick X; lean (−0.25..0.25, dead zone 0.2) → right stick X. **Triggers are unmapped** (see gotchas).
+  recenter 0.8 s) → left stick X; lean (−0.25..0.25, dead zone 0.2) → right stick X; **hand closed → RT (right) / LT
+  (left), analog** (HandOpen 1.6 → 0 .. 1.0 → 1, dead zone 0.1; user chose analog over on/off, for a VR grip later).
   Raise and out are **geometrically exclusive**: above 45° elevation ArmOut ≤ cos 45° = 0.71, below its 0.75 off-threshold.
 - `src/gamepad.rs`: `VirtualGamepad` = uinput device "Open XR Camera Controller" with **Xbox 360 USB ids
   (045e:028e)** so games/SDL/Steam know the layout. Keys BTN_SOUTH/EAST/NORTH/WEST (A/B/X/Y), TL/TR, START/SELECT
@@ -160,7 +162,8 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   skeleton stay live at camera rate.
 - **Signal log for tuning:** run with `OXR_SIGNAL_LOG=<file.csv>` and the capture loop writes one CSV row per
   frame: every bound signal value and output, extra signals (Squat, ShoulderHeight, KneesAngle), feet rise,
-  shoulder-rise jump, and joint confidences. Workflow that worked: ask the user for a scripted sequence
+  shoulder-rise jump, hand presence + openness per side (also below the presence threshold), and joint
+  confidences (incl. elbows/wrists). Workflow that worked: ask the user for a scripted sequence
   (stand 5 s, 3 squats, 3 jumps, steps, lean), then list output transitions and bucket the values in
   0.5 s windows with Python. Thresholds were set from these numbers, not guessed.
 - **Self-screenshots for debugging:** run with `OXR_SCREENSHOT_DIR=<dir>` and the app saves its own window
@@ -180,6 +183,22 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   (`onnx/model.onnx`, fp32, 9.4 MB, Apache-2.0). Fetched by `scripts/download-models.sh` into
   `models/` (git-ignored, never commit model files). I/O: `input` int32 `[1,192,192,3]` RGB 0..255 →
   `output_0` f32 `[1,1,17,3]` = (y, x, score) normalized. CPU inference ≈ 8 ms/frame in a debug build.
+- **Hands: MediaPipe hand landmark ONNX** from OpenCV Zoo (`opencv/handpose_estimation_mediapipe`,
+  `handpose_estimation_mediapipe_2023feb.onnx`, fp32, 4 MB, Apache-2.0) → `models/hand-landmark.onnx` (download script).
+  I/O: `input_1` f32 `[1,224,224,3]` RGB 0..1 → outputs by index: 0 = 21×(x,y,z) in input pixels, 1 = presence 0..1,
+  2 = handedness, 3 = world landmarks. No palm detector: `hand::HandRoi::from_pose` crops a rotated square from the
+  forearm (side 1.3 × forearm, min 0.45 × torso, center 0.3 × side past the wrist, fingers up). Loaded into the pose
+  model's ORT `Environment` (`PoseEstimator::env()`, `Environment` is a cheap `Clone`/Arc). Runs on the smoothed pose,
+  outside the `Shared` lock, before the mapper. **`hand::HandTracker`** (MediaPipe-style): after a found hand, the next
+  crop comes from its landmarks (`HandRoi::from_landmarks`: up = wrist → middle MCP, palm = max(length, 1.2 × MCP width),
+  size 2.8 palms, center 0.9 palms past the wrist, so it doesn't shrink when the fingers close). Dropped for the pose crop
+  when it disagrees (center > 1 pose-crop away, size off by > 2.5×). At most two runs per hand (tracked, then pose crop).
+  Tracking keeps raised hands near the head, where MoveNet loses the wrist.
+- **Hand signal `Signal::HandOpen(side)`** = `Hand::openness()`: mean distance of the 4 fingertips (not the thumb) from
+  the wrist in palm lengths. Logged: fist 0.7–1.0, open 1.7–2.4 (dips to 1.5–1.7). Evaluated by the `Mapper` from the
+  `hands` slice (`Mapper::update(pose, hands, dt, cal)`); `Signal::value` returns `None`. Only hands with
+  `presence ≥ MIN_PRESENCE` count; otherwise the normal dropout grace releases the trigger.
+  Release cost ≈ 3.3 ms per hand (≈ 6.5 ms both) vs. pose ≈ 5.5 ms. `MIN_PRESENCE` 0.5.
 - **ONNX Runtime: `ort` 2.0.0-rc.15** with `default-features = false` and
   `["std", "download-binaries", "copy-dylibs", "tls-rustls", "api-31"]`. The default
   `tls-native` needs OpenSSL dev headers + pkg-config, which aren't installed. rustls avoids that.
@@ -251,6 +270,15 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   to the torso) doesn't change when the body turns about the vertical axis. Lengths do.
 - **Wrist confidence is often only 0.25–0.6** at full-body distance (640x480, Lightning), so it hovers around
   `MIN_SCORE`. Use the wrist when visible and fall back to the elbow. The mapper's dropout grace handles the rest.
+- **Hand landmarks at 640x480 work better than expected** (live test 2026-12-20): hand crops are only 50–100 camera px,
+  yet fingers and fists are recognizable. Best with arms stretched to the side and when standing closer than full-body
+  distance. Weak spots: arm hanging at the side (hand edge-on against dark clothes, presence 0.1–0.5), arm stretched
+  sideways with the hand edge-on (presence 0.04 at times), and raised hands near the head where MoveNet loses the wrist
+  (no forearm → no crop at all). The pose-based crop also lands beside the hand when the wrist is bent.
+  Second test with landmark tracking (same day): raised hands are now found, both triggers follow fists reliably with
+  arms out. **Remaining weak spot: arms hanging down** (user confirmed). In the log the hanging left hand had presence
+  ≈ 0–0.1 for 10 s while the right one had 0.7–0.99, so it is the view (hand edge-on beside the hip, cluttered background),
+  not the crop geometry. Accepted as a limitation for now (roadmap 2c): the trigger then simply stays released.
 - **Gestures must not overlap.** Live test: a "raise hand" with the elbow out has a horizontal upper arm, so an
   elbow-based "arm out" and a wrist-height "hand up" fired together. Define gestures on the same geometric quantity
   (arm direction) with thresholds that can't both be met, and use the whole arm (shoulder → wrist).
@@ -261,7 +289,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - Debugging technique that worked: a temporary env-var-gated `eprintln!` in the capture loop logging joint
   coordinates/scores + signal values, a scripted movement sequence by the user, then parsing the log.
 - **Triggers from elbow bend overlap every arm gesture** (raising an arm bends the elbow): live log showed LT/RT
-  at 255 during A/B. Removed from the default mapping; planned source: hand closed (2b).
+  at 255 during A/B. Replaced by hand closed (2b).
 - **Positional axes need a generous dead zone:** with 0.25 the stick rested at 0.01–0.12 instead of 0 (body sway),
   so a character would creep. Now 0.35.
 - In the pad log, events of one frame come in a batch (keys in BUTTONS order, then axes); a press and a release in
@@ -312,4 +340,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - 2026-12-20: Jump → A (standard jump button), right arm raise moved to Y. User wanted jump + step pulses.
 - 2026-12-20: Squat via shoulder height above the remembered floor; jump via shoulder rise gated by feet; jump
   lock (user idea) and step lock. All thresholds from logged user data (`OXR_SIGNAL_LOG`).
+- 2026-12-20: Hands (2b): MediaPipe hand landmark model on pose-based crops at 640x480 (no higher resolution needed),
+  MediaPipe-style landmark tracking, openness = fingertip distance / palm length → **analog** LT/RT (user choice).
+  Hanging arms stay a known weak spot.
 - 2026-12-20: Tentative plan for later: MoveNet (17 COCO keypoints) via `ort`, gamepad via `evdev` uinput.

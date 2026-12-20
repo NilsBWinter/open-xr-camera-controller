@@ -14,7 +14,9 @@ use std::{
 use anyhow::Result;
 
 use crate::{
+    angles::Side,
     gamepad::{GamepadState, VirtualGamepad},
+    hand::{Hand, HandEstimator, HandTracker, MODEL_PATH as HAND_MODEL_PATH},
     mapping::{Binding, ControlState, Mapper},
     motion::FloorTracker,
     pose::{Joint, MODEL_PATH, Pose, PoseConfig, PoseEstimator},
@@ -67,6 +69,9 @@ pub struct Frame {
     pub raw_pose: Option<Pose>,
     /// One state per binding, in binding order.
     pub controls: Vec<ControlState>,
+    /// Hand model results this frame, one per side whose forearm is visible
+    /// (check [`Hand::found`]).
+    pub hands: Vec<Hand>,
 }
 
 /// State shared between the capture thread and the UI.
@@ -79,6 +84,8 @@ pub struct Shared {
     pub fps: f32,
     /// Time the pose model took on the last frame.
     pub inference_ms: f32,
+    /// Time the hand model took on the last frame (both hands).
+    pub hand_ms: f32,
     /// Why pose estimation is unavailable, if it is.
     pub pose_error: Option<String>,
     /// Smoothing parameters; the UI may change them at any time.
@@ -157,6 +164,16 @@ fn capture_loop(
             None
         }
     };
+    let mut hand_tracker = match &estimator {
+        Some(e) => match HandEstimator::load(e.env(), HAND_MODEL_PATH, PoseConfig::default()) {
+            Ok(h) => Some(HandTracker::new(h)),
+            Err(e) => {
+                shared.lock().unwrap().pose_error = Some(format!("Hand model: {e:#}"));
+                None
+            }
+        },
+        None => None,
+    };
     camera.open_stream()?;
 
     let fmt = camera.camera_format();
@@ -209,10 +226,31 @@ fn capture_loop(
         let pose = raw_pose
             .as_ref()
             .map(|p| smoother.smooth(p, dt, height as f32, s.smoothing));
-        let controls = mapper.update(pose.as_ref(), dt, s.calibration).to_vec();
-        if let Some(log) = &mut signal_log {
-            log.write(pose.as_ref(), &mapper, &controls);
+        let calibration = s.calibration;
+        drop(s); // the hand model runs without holding the UI lock
+
+        let started = Instant::now();
+        let mut hands = Vec::new();
+        if let (Some(t), Some(p)) = (&mut hand_tracker, &pose) {
+            match t.update(width, height, image.as_raw(), p) {
+                Ok(h) => hands = h,
+                Err(e) => {
+                    shared.lock().unwrap().pose_error = Some(format!("Hand estimation: {e:#}"));
+                    hand_tracker = None;
+                }
+            }
         }
+        let hand_ms = started.elapsed().as_secs_f32() * 1000.0;
+
+        let controls = mapper
+            .update(pose.as_ref(), &hands, dt, calibration)
+            .to_vec();
+        if let Some(log) = &mut signal_log {
+            log.write(pose.as_ref(), &hands, &mapper, &controls);
+        }
+
+        let mut s = shared.lock().unwrap();
+        s.hand_ms = hand_ms;
 
         if s.gamepad_enabled != gamepad_enabled {
             gamepad_enabled = s.gamepad_enabled;
@@ -242,6 +280,7 @@ fn capture_loop(
             controls,
             pose,
             raw_pose,
+            hands,
         });
         let elapsed = window.elapsed().as_secs_f32();
         if elapsed >= 1.0 {
@@ -268,7 +307,11 @@ impl SignalLog {
     /// Signals logged besides the bound ones.
     const EXTRA: [Signal; 3] = [Signal::Squat, Signal::ShoulderHeight, Signal::KneesAngle];
     /// Joints whose confidence is logged.
-    const JOINTS: [Joint; 8] = [
+    const JOINTS: [Joint; 12] = [
+        Joint::LeftElbow,
+        Joint::RightElbow,
+        Joint::LeftWrist,
+        Joint::RightWrist,
         Joint::LeftShoulder,
         Joint::RightShoulder,
         Joint::LeftHip,
@@ -291,7 +334,13 @@ impl SignalLog {
         })
     }
 
-    fn write(&mut self, pose: Option<&Pose>, mapper: &Mapper, controls: &[ControlState]) {
+    fn write(
+        &mut self,
+        pose: Option<&Pose>,
+        hands: &[Hand],
+        mapper: &Mapper,
+        controls: &[ControlState],
+    ) {
         let bindings = &mapper.bindings;
         let floor: &FloorTracker = mapper.floor();
         use std::io::Write;
@@ -307,6 +356,10 @@ impl SignalLog {
             header.extend(bindings.iter().map(|b| format!("out {}", b.target.label())));
             header.extend(Self::EXTRA.iter().map(|s| s.name()));
             header.extend(["feet rise".to_string(), "jump (shoulder rise)".to_string()]);
+            for side in ["left", "right"] {
+                header.push(format!("hand presence {side}"));
+                header.push(format!("hand openness {side}"));
+            }
             header.extend(Self::JOINTS.iter().map(|j| format!("score {j:?}")));
             let _ = writeln!(self.out, "{}", header.join(","));
         }
@@ -320,6 +373,12 @@ impl SignalLog {
         );
         row.push(fmt(pose.and_then(|p| floor.feet_rise(p))));
         row.push(fmt(pose.and_then(|p| floor.jump(p))));
+        for side in [Side::Left, Side::Right] {
+            // Logged even below the presence threshold, to tune it.
+            let hand = hands.iter().find(|h| h.side == side);
+            row.push(fmt(hand.map(|h| h.presence)));
+            row.push(fmt(hand.and_then(Hand::openness)));
+        }
         row.extend(
             Self::JOINTS
                 .iter()
