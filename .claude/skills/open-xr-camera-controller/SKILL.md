@@ -74,7 +74,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 | 3.1+3.2 | One Euro keypoint smoothing (tunable in UI) + 2D joint angles (shoulder, elbow, hip, knee × L/R) in side panel and on image (v0.3.0, PR #3) | user-tested 2026-12-20: angles look right; default smoothing OK |
 | 3.3 | Generic input-mapping layer: body signals → controls (buttons with hysteresis, axes with range + dead zone), bindings as data, live Controls panel, sideways position + Set center (v0.4.0, PR #4) | user-tested 2026-12-20: arm gestures, position, panel OK |
 | 4 | Output: virtual gamepad via Linux uinput (`evdev` crate), Xbox-style buttons + sticks (v0.5.0, PR #5) | done; browser test (controllertest.io) by user 2026-12-20: recognized, X fired |
-| 2c | **Hands with arms hanging down** (known limitation of 2b, user: mark for later): the hand beside the hip is often not found (presence ≈ 0–0.1 on one side, cluttered background). Ideas: record the model's crops in that pose and test against them; bigger/shifted crop for hanging arms; placement guide (8) checking background/lighting; depth camera | planned (later) |
+| 2c | **Hands with arms hanging down** (known limitation of 2b): a lost hanging hand was never found again. Cause: pose crop too big for a fist (not the background). Fix: tighter pose crop + refinement from the failed attempt's landmarks; recorded hanging fists recovered 0% → 88–100%; live both fists found 89–100%, LT/RT 0.9–1.0 | done: v0.12.0 (`feature/hanging-arm-hands`), user-tested 2026-12-21 |
 | 4a | Whole-body moves: jump (A), squat (X), step pulses on the left stick, jump lock + step lock (v0.6.0, PR #6) | done; user-tested with signal logs 2026-12-20; game test pending |
 | 4b | Menu buttons: Start = both arms raised, held 1 s (generic button hold time); Back = arms crossed at the chest, held 1 s. First real game test (Godot demo) 2026-12-20 found the corrupt-frame freeze (fixed v0.7.1) and the missing Start | done: Start v0.8.0 (`feature/start-gesture`, user-tested in the game), Back v0.9.0 (`feature/back-gesture`) |
 | 5 | Output: VR controllers (Valve Index style) via a SteamVR/OpenVR driver fed by the app over local IPC. Needs 3D hand position + orientation, hand open/closed (2b) for grip/trigger | planned |
@@ -184,6 +184,12 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - **Self-screenshots for debugging:** run with `OXR_SCREENSHOT_DIR=<dir>` and the app saves its own window
   every 250 ms as `shot-NNNN.ppm` (max 400) via `ctx.request_screenshot`. Convert with Python PIL
   (`python3 -I`, available) to PNG and view them; compare crops across shots to detect layout jitter.
+- **Frame and hand-crop dumps** (`src/debug_dump.rs`, v0.12.0): `OXR_FRAME_DIR=<dir>` saves camera frames,
+  `OXR_HAND_CROP_DIR=<dir>` the 224×224 hand-model inputs as `<ms>-<side>-<tracked|pose|refined>-p<presence>.ppm`, both
+  every 250 ms (max 1000), names start with ms since start so they line up. **Offline crop tuning:**
+  `OXR_EVAL_FRAMES=<frames dir> cargo test --release eval_crops -- --ignored --nocapture` runs MoveNet + the hand model
+  on every recorded frame (no tracking = recovery case) and prints CSV presence per crop variant, with and without
+  refinement. Record once with the user, then tune offline instead of asking for repeated live tests.
 - Later stages (gestures, gamepad) should also run off the UI thread and publish
   results through the same shared-state pattern.
 
@@ -202,12 +208,15 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   `handpose_estimation_mediapipe_2023feb.onnx`, fp32, 4 MB, Apache-2.0) → `models/hand-landmark.onnx` (download script).
   I/O: `input_1` f32 `[1,224,224,3]` RGB 0..1 → outputs by index: 0 = 21×(x,y,z) in input pixels, 1 = presence 0..1,
   2 = handedness, 3 = world landmarks. No palm detector: `hand::HandRoi::from_pose` crops a rotated square from the
-  forearm (side 1.3 × forearm, min 0.45 × torso, center 0.3 × side past the wrist, fingers up). Loaded into the pose
+  forearm (side 0.9 × forearm, min 0.32 × torso, center 0.2 × side past the wrist, fingers up; was 1.3/0.45/0.3 until
+  v0.11, too big for a fist, see gotchas). Loaded into the pose
   model's ORT `Environment` (`PoseEstimator::env()`, `Environment` is a cheap `Clone`/Arc). Runs on the smoothed pose,
   outside the `Shared` lock, before the mapper. **`hand::HandTracker`** (MediaPipe-style): after a found hand, the next
   crop comes from its landmarks (`HandRoi::from_landmarks`: up = wrist → middle MCP, palm = max(length, 1.2 × MCP width),
   size 2.8 palms, center 0.9 palms past the wrist, so it doesn't shrink when the fingers close). Dropped for the pose crop
-  when it disagrees (center > 1 pose-crop away, size off by > 2.5×). At most two runs per hand (tracked, then pose crop).
+  when it disagrees (center > 1 pose-crop away, size off by > 2.5×). **Refinement** (v0.12.0): when the pose crop doesn't
+  find the hand, a crop from that attempt's (rough) landmarks is tried once more if it agrees with the pose crop. At
+  most three runs per hand (tracked, pose, refined); the extra run only happens while a hand is lost.
   Tracking keeps raised hands near the head, where MoveNet loses the wrist.
 - **Hand signal `Signal::HandOpen(side)`** = `Hand::openness()`: mean distance of the 4 fingertips (not the thumb) from
   the wrist in palm lengths. Logged: fist 0.7–1.0, open 1.7–2.4 (dips to 1.5–1.7). Evaluated by the `Mapper` from the
@@ -315,9 +324,11 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   sideways with the hand edge-on (presence 0.04 at times), and raised hands near the head where MoveNet loses the wrist
   (no forearm → no crop at all). The pose-based crop also lands beside the hand when the wrist is bent.
   Second test with landmark tracking (same day): raised hands are now found, both triggers follow fists reliably with
-  arms out. **Remaining weak spot: arms hanging down** (user confirmed). In the log the hanging left hand had presence
-  ≈ 0–0.1 for 10 s while the right one had 0.7–0.99, so it is the view (hand edge-on beside the hip, cluttered background),
-  not the crop geometry. Accepted as a limitation for now (roadmap 2c): the trigger then simply stays released.
+  arms out. **Arms hanging down** were the remaining weak spot. The first guess (view/background) was wrong:
+  recorded crops (2026-12-21) showed tracked crops find a hanging fist (0.84–0.95), but once lost, the pose crop
+  (1.3 forearms) showed the fist small in a corner of mostly background (presence 0.02–0.28), so it never came back.
+  Fixed in v0.12.0 with a tighter pose crop + refinement (see hand architecture). Very tight crops (≤ 0.6×) got worse
+  because the MoveNet wrist is often beside the hand. Lesson: **look at the model's actual inputs before guessing.**
 - **Gestures must not overlap.** Live test: a "raise hand" with the elbow out has a horizontal upper arm, so an
   elbow-based "arm out" and a wrist-height "hand up" fired together. Define gestures on the same geometric quantity
   (arm direction) with thresholds that can't both be met, and use the whole arm (shoulder → wrist).
@@ -379,6 +390,8 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - 2026-12-20: Jump → A (standard jump button), right arm raise moved to Y. User wanted jump + step pulses.
 - 2026-12-20: Squat via shoulder height above the remembered floor; jump via shoulder rise gated by feet; jump
   lock (user idea) and step lock. All thresholds from logged user data (`OXR_SIGNAL_LOG`).
+- 2026-12-21: v0.12.0: 2c hanging-arm hands: tighter pose crop (0.9 forearm) + refinement, chosen from an offline
+  comparison of 12 crop variants on recorded frames (debug dumps + ignored eval test).
 - 2026-12-21: v0.11.0: Start mutes Y/B (parts of a combined gesture) + Y/B hold 0.2 s (user choice over no delay).
 - 2026-12-21: v0.10.0: Camera default: remember the last working camera by name + fall back at start (user choice).
 - 2026-12-21: v0.9.0: Back = arms crossed at the chest, held 1 s (user-chosen gesture); wrist gap, not wrist swap.
