@@ -27,3 +27,6 @@ rustc-ice-*.txt
 # Added by cargo
 
 /target
+
+# Downloaded ML models (see scripts/download-models.sh)
+/models/

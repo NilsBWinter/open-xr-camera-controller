@@ -1,7 +1,12 @@
 mod camera;
+mod pose;
 
 use camera::{CameraDevice, CameraWorker, list_cameras};
-use eframe::egui;
+use eframe::egui::{self, Color32, Pos2, Rect, Stroke};
+use pose::{BONES, Pose};
+
+/// Joints below this confidence are treated as not visible.
+const MIN_SCORE: f32 = 0.3;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -25,6 +30,11 @@ struct App {
     selected: Option<CameraDevice>,
     worker: Option<CameraWorker>,
     texture: Option<egui::TextureHandle>,
+    /// Size of the frame in `texture`, in pixels.
+    frame_size: egui::Vec2,
+    /// Pose detected in the frame currently shown.
+    pose: Option<Pose>,
+    show_skeleton: bool,
     error: Option<String>,
 }
 
@@ -36,6 +46,9 @@ impl App {
             selected: None,
             worker: None,
             texture: None,
+            frame_size: egui::Vec2::ZERO,
+            pose: None,
+            show_skeleton: true,
             error: None,
         };
         app.refresh_devices();
@@ -67,6 +80,7 @@ impl App {
         // Drop the old worker first so the device is released before reopening.
         self.worker = None;
         self.texture = None;
+        self.pose = None;
         let ctx = self.ctx.clone();
         self.worker = Some(CameraWorker::start(device.index.clone(), move || {
             ctx.request_repaint()
@@ -80,6 +94,8 @@ impl App {
         let Some(frame) = worker.shared.lock().unwrap().latest.take() else {
             return;
         };
+        self.frame_size = egui::vec2(frame.width as f32, frame.height as f32);
+        self.pose = frame.pose;
         let image = egui::ColorImage::from_rgb(
             [frame.width as usize, frame.height as usize],
             &frame.rgb,
@@ -126,6 +142,8 @@ impl eframe::App for App {
                 {
                     self.select(d);
                 }
+                ui.separator();
+                ui.checkbox(&mut self.show_skeleton, "Show skeleton");
             });
         });
 
@@ -134,22 +152,55 @@ impl eframe::App for App {
                 ui.colored_label(egui::Color32::RED, e);
             } else if let Some(w) = &self.worker {
                 let s = w.shared.lock().unwrap();
-                ui.label(format!("{}   |   {:.1} fps", s.status, s.fps));
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "{}   |   {:.1} fps   |   pose {:.1} ms",
+                        s.status, s.fps, s.inference_ms
+                    ));
+                    if let Some(e) = &s.pose_error {
+                        ui.colored_label(Color32::RED, e);
+                    }
+                });
             } else {
                 ui.label("No camera found");
             }
         });
 
         egui::CentralPanel::default().show(ui, |ui| match &self.texture {
-            // Scale the image to fit the panel while keeping its aspect ratio.
             Some(t) => {
-                ui.centered_and_justified(|ui| {
-                    ui.add(egui::Image::new(t).shrink_to_fit());
-                });
+                // Scale the image to fit the panel while keeping its aspect ratio.
+                let area = ui.available_rect_before_wrap();
+                let scale = (area.width() / self.frame_size.x).min(area.height() / self.frame_size.y);
+                let rect = Rect::from_center_size(area.center(), self.frame_size * scale);
+                egui::Image::new(t).paint_at(ui, rect);
+                if self.show_skeleton
+                    && let Some(pose) = &self.pose
+                {
+                    draw_skeleton(ui.painter(), pose, rect, scale);
+                }
             }
             None => {
                 ui.centered_and_justified(|ui| ui.label("Waiting for camera…"));
             }
         });
+    }
+}
+
+/// Draws bones and joints of `pose` over the image shown in `rect`.
+fn draw_skeleton(painter: &egui::Painter, pose: &Pose, rect: Rect, scale: f32) {
+    let to_screen = |x: f32, y: f32| Pos2::new(rect.min.x + x * scale, rect.min.y + y * scale);
+    for (a, b) in BONES {
+        let (ka, kb) = (pose.joint(a), pose.joint(b));
+        if ka.score >= MIN_SCORE && kb.score >= MIN_SCORE {
+            painter.line_segment(
+                [to_screen(ka.x, ka.y), to_screen(kb.x, kb.y)],
+                Stroke::new(3.0, Color32::from_rgb(0, 220, 255)),
+            );
+        }
+    }
+    for kp in &pose.keypoints {
+        if kp.score >= MIN_SCORE {
+            painter.circle_filled(to_screen(kp.x, kp.y), 4.0, Color32::from_rgb(255, 80, 40));
+        }
     }
 }
