@@ -122,6 +122,16 @@ impl Signal {
     }
 
     /// Unit suffix for display.
+    /// The signals this one is built from. While a button on a combined
+    /// gesture is active, buttons on its parts are muted (see `Mapper`), so
+    /// raising both arms for Start doesn't also press Y and B.
+    pub fn parts(self) -> &'static [Signal] {
+        match self {
+            Self::BothArmsRaised => &[Self::ArmRaise(Side::Left), Self::ArmRaise(Side::Right)],
+            _ => &[],
+        }
+    }
+
     pub fn unit(self) -> &'static str {
         match self {
             Self::Angle(..) | Self::KneesAngle | Self::ArmRaise(_) | Self::BothArmsRaised => "°",
@@ -369,7 +379,7 @@ pub mod tests {
         assert!(approx(Signal::HandHeight(Side::Right).value(&p), 0.5));
     }
 
-    fn set(p: &mut Pose, j: Joint, x: f32, y: f32) {
+    pub fn set(p: &mut Pose, j: Joint, x: f32, y: f32) {
         p.keypoints[j as usize] = Keypoint { x, y, score: 0.9 };
     }
 
