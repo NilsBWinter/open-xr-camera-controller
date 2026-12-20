@@ -77,6 +77,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 | 5 | Output: VR controllers (Valve Index style) via a SteamVR/OpenVR driver fed by the app over local IPC. Needs 3D hand position + orientation, hand open/closed (2b) for grip/trigger | planned |
 | 6 | Tracking-data API for other apps (e.g. OSC/UDP or WebSocket) | idea |
 | 7 | Mapping profiles (TOML) per game + mapping editor in the UI | planned |
+| 8 | **Placement guide / setup calibration:** help the person stand where tracking works well. Ideas: check that the needed joints are visible with a margin to the frame edges, body height in a good range (not too close/far), roughly centered; show live guidance on the video ("step back", "move left", target outline, green when good); optionally a short setup wizard that also sets the center (`Calibration`) and later per-person ranges | planned (user idea 2026-12-20) |
 
 ## Architecture
 
@@ -257,4 +258,5 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   calibration; BodyX drives left stick X, Lean moved to right stick X.
 - 2026-12-20: A/B use `ArmRaise` (degrees) instead of `HandHeight`, to be exclusive with RB/LB.
 - 2026-12-20: UI numbers refresh at ~7 Hz (150 ms); inputs and indicators stay at camera rate.
+- 2026-12-20: Future feature (user): placement guide / setup calibration so the person stands where body tracking recognizes them well (roadmap #8).
 - 2026-12-20: Tentative plan for later: MoveNet (17 COCO keypoints) via `ort`, gamepad via `evdev` uinput.
