@@ -1,11 +1,14 @@
 mod angles;
 mod camera;
+mod mapping;
 mod pose;
+mod signals;
 mod smoothing;
 
 use angles::{AngleKind, Side};
 use camera::{CameraDevice, CameraWorker, list_cameras};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke};
+use mapping::{Binding, ControlKind, ControlState, default_bindings};
 use pose::{BONES, MIN_SCORE, Pose};
 use smoothing::SmoothingConfig;
 
@@ -42,6 +45,10 @@ struct App {
     show_raw: bool,
     /// Owned by the UI and pushed to the worker, so it survives camera switches.
     smoothing: SmoothingConfig,
+    /// Active body → controller mapping (sent to the worker on camera start).
+    bindings: Vec<Binding>,
+    /// Live control states of the frame currently shown, in binding order.
+    controls: Vec<ControlState>,
     error: Option<String>,
 }
 
@@ -60,6 +67,8 @@ impl App {
             show_angles: true,
             show_raw: false,
             smoothing: SmoothingConfig::default(),
+            bindings: default_bindings(),
+            controls: Vec::new(),
             error: None,
         };
         app.refresh_devices();
@@ -93,8 +102,9 @@ impl App {
         self.texture = None;
         self.pose = None;
         self.raw_pose = None;
+        self.controls.clear();
         let ctx = self.ctx.clone();
-        self.worker = Some(CameraWorker::start(device.index.clone(), move || {
+        self.worker = Some(CameraWorker::start(device.index.clone(), self.bindings.clone(), move || {
             ctx.request_repaint()
         }));
         self.selected = Some(device);
@@ -113,6 +123,7 @@ impl App {
         self.frame_size = egui::vec2(frame.width as f32, frame.height as f32);
         self.pose = frame.pose;
         self.raw_pose = frame.raw_pose;
+        self.controls = frame.controls;
         let image = egui::ColorImage::from_rgb(
             [frame.width as usize, frame.height as usize],
             &frame.rgb,
@@ -185,7 +196,13 @@ impl eframe::App for App {
 
         egui::Panel::right("measurements")
             .resizable(false)
-            .show(ui, |ui| self.measurements_panel(ui));
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    self.controls_panel(ui);
+                    ui.add_space(12.0);
+                    self.measurements_panel(ui);
+                })
+            });
 
         egui::CentralPanel::default().show(ui, |ui| match &self.texture {
             Some(t) => {
@@ -212,6 +229,35 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn controls_panel(&self, ui: &mut egui::Ui) {
+        ui.heading("Controls");
+        ui.label("Body → gamepad mapping (live)");
+        ui.add_space(4.0);
+        egui::Grid::new("controls")
+            .num_columns(3)
+            .striped(true)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                for (i, b) in self.bindings.iter().enumerate() {
+                    let state = self.controls.get(i).copied().unwrap_or_default();
+                    ui.strong(b.target.label());
+                    let rule = match b.kind {
+                        ControlKind::Button { on, off } => format!("on {on}, off {off}"),
+                        ControlKind::Axis { from, to, .. } => format!("{from} → {to}"),
+                    };
+                    let value = state
+                        .signal
+                        .map_or("–".to_string(), |v| format!("{v:.2}{}", b.signal.unit()));
+                    ui.label(format!("{}\n{value}   ({rule})", b.signal.name()));
+                    match b.kind {
+                        ControlKind::Button { .. } => button_light(ui, state.output > 0.5),
+                        ControlKind::Axis { bipolar, .. } => axis_bar(ui, state.output, bipolar),
+                    }
+                    ui.end_row();
+                }
+            });
+    }
+
     fn measurements_panel(&mut self, ui: &mut egui::Ui) {
         ui.heading("Joint angles");
         ui.label("2D, in the image plane · 180° = straight");
@@ -256,6 +302,34 @@ impl App {
             self.smoothing = SmoothingConfig::default();
         }
     }
+}
+
+/// A round indicator: lit when the button is pressed.
+fn button_light(ui: &mut egui::Ui, pressed: bool) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+    let fill = if pressed {
+        Color32::from_rgb(60, 220, 90)
+    } else {
+        Color32::from_gray(60)
+    };
+    ui.painter().circle_filled(rect.center(), 8.0, fill);
+}
+
+/// A horizontal bar for an axis value: centered for -1..1, left-aligned for 0..1.
+fn axis_bar(ui: &mut egui::Ui, value: f32, bipolar: bool) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(90.0, 14.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 3.0, Color32::from_gray(50));
+    let (start, end) = if bipolar {
+        let center = rect.center().x;
+        let x = center + value.clamp(-1.0, 1.0) * rect.width() / 2.0;
+        painter.vline(center, rect.y_range(), Stroke::new(1.0, Color32::from_gray(120)));
+        (center.min(x), center.max(x))
+    } else {
+        (rect.left(), rect.left() + value.clamp(0.0, 1.0) * rect.width())
+    };
+    let bar = Rect::from_x_y_ranges(start..=end, rect.y_range());
+    painter.rect_filled(bar, 3.0, Color32::from_rgb(60, 160, 255));
 }
 
 /// Writes each visible joint angle next to its vertex joint.

@@ -72,7 +72,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 | 2a | Performance pass for low-end hardware: ORT threads/spinning, bench tool | done: v0.2.1 (PR #2) |
 | 2b | Hand state: open vs. closed per hand (no fine finger tracking needed). Idea: crop around MoveNet wrists → small hand-landmark model (e.g. MediaPipe 21-point) → classify from finger geometry | planned (user requirement) |
 | 3.1+3.2 | One Euro keypoint smoothing (tunable in UI) + 2D joint angles (shoulder, elbow, hip, knee × L/R) in side panel and on image (v0.3.0, PR #3) | user-tested 2026-12-20: angles look right; default smoothing OK |
-| 3.3 | Generic input-mapping layer: pose → abstract controls (digital buttons with hysteresis, analog axes), defined as data, shown live. No exercise semantics | next (user chose: gamepad first) |
+| 3.3 | Generic input-mapping layer: body signals → controls (buttons with hysteresis, axes with range + dead zone), bindings as data, live Controls panel (v0.4.0, `feature/input-mapping`) | built, awaiting user test |
 | 4 | Output: virtual gamepad via Linux uinput (`evdev` crate), Xbox-style buttons + sticks | planned |
 | 5 | Output: VR controllers (Valve Index style) via a SteamVR/OpenVR driver fed by the app over local IPC. Needs 3D hand position + orientation, hand open/closed (2b) for grip/trigger | planned |
 | 6 | Tracking-data API for other apps (e.g. OSC/UDP or WebSocket) | idea |
@@ -103,6 +103,21 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   middle joint in degrees (180 = straight), `None` if a joint is below `MIN_SCORE`.
   Shoulder = hip–shoulder–elbow (arm raise vs torso), hip = shoulder–hip–knee.
 - `pose::MIN_SCORE` (0.3) is the single visibility threshold used everywhere.
+- `src/signals.rs`: `Signal` = generic continuous body measurements: `Angle(kind, side)`,
+  `KneesAngle` (avg), `HandHeight(side)` (+ = wrist above shoulder), `HandOut(side)` (+ = away from
+  body), `Lean` (+ = toward the person's right). Positions in **body units** = torso length
+  (shoulder center → hip center); if hips aren't visible, shoulder width × 1.4. Directional signs follow
+  the person's own right/up.
+- `src/mapping.rs`: `Binding { signal, kind, target }`. `ControlKind::Button { on, off }` with hysteresis
+  (`on > off` → triggers on high values, `on < off` → on low values). `ControlKind::Axis { from, to,
+  bipolar, deadzone }` (`to < from` inverts, output rescaled after the dead zone). `Target` = Xbox-style
+  controls (A/B/X/Y, bumpers, Start/Select, D-pad, sticks −1..1, triggers 0..1). **Safety rule:** signal
+  unavailable → button released, axis neutral. `Mapper` runs on the capture thread (outputs must work
+  without the UI). The App owns `bindings` and passes a clone to `CameraWorker::start`. `Frame.controls` has
+  one `ControlState { signal, output }` per binding.
+- Default mapping (`default_bindings()`, first guesses): right/left hand raised (HandHeight on 0.4 / off 0.25)
+  → A/B; right/left arm out sideways (HandOut on 0.8 / off 0.6) → RB/LB; squat (KneesAngle on 130° / off 150°)
+  → X; lean (−0.25..0.25, dead zone 0.2) → left stick X; elbow bend (160°→60°) → LT/RT.
 - UI draws the skeleton with egui's painter over the image rect (joints with score < 0.3 hidden),
   "Show skeleton" toggle, status bar shows inference ms.
 - Later stages (gestures, gamepad) should also run off the UI thread and publish
@@ -205,4 +220,5 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - 2026-12-20: **Scope change (user):** the app is an input interface/API that replaces VR controllers and
   emulates gamepads/Index controllers. No exercise logic in the app. Roadmap re-planned accordingly.
 - 2026-12-20: Output order (user): **gamepad first** (3.3 mapping layer → 4 uinput gamepad), VR controllers after.
+- 2026-12-20: Mapping layer = signals (generic measurements) + bindings (data). Lost tracking releases everything.
 - 2026-12-20: Tentative plan for later: MoveNet (17 COCO keypoints) via `ort`, gamepad via `evdev` uinput.
