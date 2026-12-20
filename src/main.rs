@@ -5,6 +5,7 @@ mod hand;
 mod mapping;
 mod motion;
 mod pose;
+mod settings;
 mod signals;
 mod smoothing;
 
@@ -38,6 +39,11 @@ struct App {
     /// because the device list can change on refresh).
     selected: Option<CameraDevice>,
     worker: Option<CameraWorker>,
+    /// The current worker has delivered at least one frame.
+    got_frame: bool,
+    /// Cameras still to try if the current one fails before its first frame.
+    /// Only filled at start; a camera picked by hand shows its error instead.
+    fallbacks: Vec<CameraDevice>,
     texture: Option<egui::TextureHandle>,
     /// Size of the frame in `texture`, in pixels.
     frame_size: egui::Vec2,
@@ -123,6 +129,8 @@ impl App {
             devices: Vec::new(),
             selected: None,
             worker: None,
+            got_frame: false,
+            fallbacks: Vec::new(),
             texture: None,
             frame_size: egui::Vec2::ZERO,
             pose: None,
@@ -143,8 +151,12 @@ impl App {
             screenshots: Screenshots::from_env(),
         };
         app.refresh_devices();
-        if !app.devices.is_empty() {
-            app.select(app.devices[0].clone());
+        let last = settings::load_last_camera();
+        let mut order = settings::startup_order(&app.devices, last.as_deref());
+        if !order.is_empty() {
+            let first = order.remove(0);
+            app.select(first);
+            app.fallbacks = order;
         }
         app
     }
@@ -170,6 +182,7 @@ impl App {
     fn select(&mut self, device: CameraDevice) {
         // Drop the old worker first so the device is released before reopening.
         self.worker = None;
+        self.got_frame = false;
         self.texture = None;
         self.pose = None;
         self.raw_pose = None;
@@ -185,6 +198,23 @@ impl App {
         self.selected = Some(device);
     }
 
+    /// At start: if the camera failed before showing any video (e.g. the 3D
+    /// camera that rejects the requested format), move on to the next one.
+    fn try_next_camera_on_failure(&mut self) {
+        if self.got_frame || self.fallbacks.is_empty() {
+            return;
+        }
+        let failed = self
+            .worker
+            .as_ref()
+            .and_then(|w| w.shared.lock().unwrap().capture_error.clone());
+        if let Some(error) = failed {
+            let next = self.fallbacks.remove(0);
+            eprintln!("Trying {} ({}) next after: {error}", next.name, next.index);
+            self.select(next);
+        }
+    }
+
     /// Moves the newest captured frame (if any) into the GPU texture.
     fn upload_latest_frame(&mut self) {
         let Some(worker) = &self.worker else { return };
@@ -197,6 +227,13 @@ impl App {
         }) else {
             return;
         };
+        if !self.got_frame {
+            self.got_frame = true;
+            self.fallbacks.clear();
+            if let Some(d) = &self.selected {
+                settings::save_last_camera(&d.name);
+            }
+        }
         self.frame_size = egui::vec2(frame.width as f32, frame.height as f32);
         self.pose = frame.pose;
         self.raw_pose = frame.raw_pose;
@@ -225,6 +262,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.upload_latest_frame();
+        self.try_next_camera_on_failure();
         if let Some(shots) = &mut self.screenshots {
             shots.tick(ui.ctx());
         }
@@ -255,6 +293,7 @@ impl eframe::App for App {
                 if let Some(d) = choice
                     && self.selected.as_ref() != Some(&d)
                 {
+                    self.fallbacks.clear();
                     self.select(d);
                 }
                 ui.separator();

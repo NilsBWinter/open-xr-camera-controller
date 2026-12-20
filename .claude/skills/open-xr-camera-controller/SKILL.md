@@ -91,6 +91,11 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   **newest** frame in `Arc<Mutex<Shared>>` (older ones are dropped, never queued), then calls a
   callback (`ctx.request_repaint()`). Dropping the worker stops and joins the thread,
   which releases the device. Switching cameras = drop the old worker, start a new one.
+- `src/settings.rs`: settings kept across restarts as plain files in `$XDG_CONFIG_HOME/open-xr-camera-controller/`
+  (no serde/eframe persistence needed). `last-camera` = name of the camera that last delivered a frame (names, not
+  indices: indices change on replug). `startup_order()` puts it first. `App` tries cameras in that order and moves on
+  when one fails before its first frame (`fallbacks`, `got_frame`); a camera picked by hand clears the fallbacks and
+  shows its error.
 - `src/pose.rs`: `PoseEstimator` (MoveNet via `ort`), `Joint` enum (17 COCO joints in
   model order), `BONES`, `Pose`/`Keypoint` in **frame pixel coordinates**. Frames are
   letterboxed (padded to a square, centered, black) then bilinear-resampled to 192x192.
@@ -297,8 +302,9 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   bottom edge (log back3.csv: 4 presses). Fix: `ArmsCrossed` also needs **both elbows and both hips visible (≥ 0.3)**;
   real crossings had ≥ 0.34, the desk ≈ 0.1. Confirmed in a live run (no desk presses, every crossing fired).
 - **First camera in the list fails to open:** index 0 is the 3D camera (eTronVideo), which errors with "Could not get device
-  property CameraFormat"; the user switches to the webcam by hand. Since v0.7.1 the error also goes to stderr. Idea: start
-  with the first camera that opens, or remember the last one.
+  property CameraFormat"; before v0.10.0 the user switched to the webcam by hand. Since v0.10.0 the app falls back to the next camera
+  (stderr: "Trying … next after: …") and remembers the working one. It stays in the list (depth camera, later). It passes
+  the `list_cameras` probe (`RequestedFormatType::None`) and only fails with the real format request.
 - **Hand landmarks at 640x480 work better than expected** (live test 2026-12-20): hand crops are only 50–100 camera px,
   yet fingers and fists are recognizable. Best with arms stretched to the side and when standing closer than full-body
   distance. Weak spots: arm hanging at the side (hand edge-on against dark clothes, presence 0.1–0.5), arm stretched
@@ -369,6 +375,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - 2026-12-20: Jump → A (standard jump button), right arm raise moved to Y. User wanted jump + step pulses.
 - 2026-12-20: Squat via shoulder height above the remembered floor; jump via shoulder rise gated by feet; jump
   lock (user idea) and step lock. All thresholds from logged user data (`OXR_SIGNAL_LOG`).
+- 2026-12-21: v0.10.0: Camera default: remember the last working camera by name + fall back at start (user choice).
 - 2026-12-21: v0.9.0: Back = arms crossed at the chest, held 1 s (user-chosen gesture); wrist gap, not wrist swap.
 - 2026-12-20: v0.8.0: Start = both arms raised and held 1 s (user-chosen gesture); generic button hold time.
 - 2026-12-20: v0.7.1 fix: corrupt MJPEG frames are skipped instead of silently ending capture (see gotchas).
