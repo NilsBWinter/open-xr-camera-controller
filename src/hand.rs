@@ -10,7 +10,8 @@
 //! Model I/O (OpenCV Zoo `handpose_estimation_mediapipe_2023feb.onnx`, Apache-2.0):
 //! - input:  f32 `[1, 224, 224, 3]`, RGB 0..1
 //! - outputs: 21 landmarks `(x, y, z)` in input pixels, hand presence 0..1,
-//!   handedness 0..1, and 21 world landmarks (unused).
+//!   handedness 0..1, and 21 world landmarks `(x, y, z)` in meters around the
+//!   hand's center (true 3D shape, used for finger curl).
 
 use std::path::Path;
 
@@ -20,6 +21,7 @@ use ort::{environment::Environment, session::Session, value::TensorRef};
 use crate::angles::Side;
 use crate::debug_dump::DumpDir;
 use crate::pose::{Joint, MIN_SCORE, Pose, PoseConfig};
+use crate::quat;
 
 pub const MODEL_PATH: &str = "models/hand-landmark.onnx";
 const INPUT_SIZE: usize = 224;
@@ -38,6 +40,21 @@ pub mod landmark {
     /// when making a fist from the front, so it's left out).
     pub const FINGER_TIPS: [usize; 4] = [8, 12, 16, 20];
 }
+
+/// Landmarks of each finger from its base to its tip: thumb, index, middle,
+/// ring, little finger. The wrist comes before each chain.
+const FINGER_CHAINS: [[usize; 4]; 5] = [
+    [1, 2, 3, 4],
+    [5, 6, 7, 8],
+    [9, 10, 11, 12],
+    [13, 14, 15, 16],
+    [17, 18, 19, 20],
+];
+/// Summed joint bend (degrees) of a relaxed open finger and of a fist, per
+/// finger (thumb first): curl 0 and 1. Fingers bend at 3 joints (knuckle,
+/// middle, end joint); the thumb at 2 (its base joint barely moves).
+const CURL_OPEN_DEG: [f32; 5] = [15.0, 20.0, 20.0, 20.0, 20.0];
+const CURL_FIST_DEG: [f32; 5] = [110.0, 220.0, 220.0, 220.0, 220.0];
 
 /// Pairs of landmarks connected by a line, for drawing.
 pub const HAND_BONES: [(usize, usize); 21] = [
@@ -235,6 +252,8 @@ pub struct Hand {
     pub roi: HandRoi,
     /// `(x, y)` in frame pixels, MediaPipe landmark order.
     pub landmarks: [(f32, f32); NUM_LANDMARKS],
+    /// 3D landmarks in meters around the hand's center (camera axes).
+    pub world: [[f32; 3]; NUM_LANDMARKS],
     /// Model confidence that the crop contains a hand, 0..1.
     pub presence: f32,
 }
@@ -262,6 +281,59 @@ impl Hand {
             .map(|&t| dist(wrist, self.landmarks[t]))
             .sum();
         Some(tips / FINGER_TIPS.len() as f32 / palm)
+    }
+
+    /// The palm's rotation ([`quat::palm_frame`]) in the body frame with
+    /// OpenVR axes: x = the person's right, y = up, z = backward (away from
+    /// the camera). The world landmarks are in the crop's axes (x right,
+    /// y down, z away from the camera); the crop is the frame turned so the
+    /// fingers point up, which is undone here. None for a degenerate hand.
+    pub fn palm_rotation(&self) -> Option<quat::Quat> {
+        use landmark::*;
+        let up = self.roi.up;
+        let right = (-up.1, up.0); // crop x in the frame, see `HandRoi::to_frame`
+        let to_body = |w: [f32; 3]| {
+            let frame_x = w[0] * right.0 - w[1] * up.0;
+            let frame_y = w[0] * right.1 - w[1] * up.1;
+            // The camera faces the person: their right is the image's left,
+            // up is image-up, backward is away from the camera.
+            [-frame_x, -frame_y, w[2]]
+        };
+        let p = |i: usize| to_body(self.world[i]);
+        let frame = quat::palm_frame(p(WRIST), p(INDEX_MCP), p(MIDDLE_MCP), p(PINKY_MCP))?;
+        Some(quat::from_columns(frame))
+    }
+
+    /// How bent each finger is, 0 (straight) .. 1 (fist), thumb first. From
+    /// the joint angles of the 3D world landmarks, so it doesn't depend on
+    /// the distance or on which way the hand faces the camera.
+    pub fn finger_curls(&self) -> [f32; 5] {
+        let w = &self.world;
+        let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let angle = |u: [f32; 3], v: [f32; 3]| {
+            let dot = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+            let len = (u.iter().map(|x| x * x).sum::<f32>() * v.iter().map(|x| x * x).sum::<f32>())
+                .sqrt();
+            if len < 1e-9 {
+                0.0
+            } else {
+                (dot / len).clamp(-1.0, 1.0).acos().to_degrees()
+            }
+        };
+        std::array::from_fn(|finger| {
+            let chain = FINGER_CHAINS[finger];
+            let points = [landmark::WRIST, chain[0], chain[1], chain[2], chain[3]].map(|i| w[i]);
+            // Bend at each joint: angle between the bone before and after.
+            let bends =
+                (1..4).map(|j| angle(sub(points[j], points[j - 1]), sub(points[j + 1], points[j])));
+            let total: f32 = if finger == 0 {
+                bends.skip(1).sum() // thumb: base joint left out
+            } else {
+                bends.sum()
+            };
+            ((total - CURL_OPEN_DEG[finger]) / (CURL_FIST_DEG[finger] - CURL_OPEN_DEG[finger]))
+                .clamp(0.0, 1.0)
+        })
     }
 }
 
@@ -421,10 +493,21 @@ impl HandEstimator {
         for (lm, &[x, y, _z]) in landmarks.iter_mut().zip(points.as_chunks::<3>().0) {
             *lm = roi.to_frame(x / INPUT_SIZE as f32, y / INPUT_SIZE as f32);
         }
+        let (_, world_points) = outputs[3].try_extract_tensor::<f32>()?;
+        ensure!(
+            world_points.len() == NUM_LANDMARKS * 3,
+            "unexpected world landmark size {}",
+            world_points.len()
+        );
+        let mut world = [[0.0; 3]; NUM_LANDMARKS];
+        for (w, p) in world.iter_mut().zip(world_points.as_chunks::<3>().0) {
+            *w = *p;
+        }
         Ok(Hand {
             side,
             roi,
             landmarks,
+            world,
             presence,
         })
     }
@@ -466,8 +549,70 @@ mod tests {
             side: Side::Right,
             roi: HandRoi::from_landmarks(&lm).unwrap(),
             landmarks: lm,
+            world: [[0.0; 3]; NUM_LANDMARKS],
             presence: 1.0,
         }
+    }
+
+    /// World landmarks with every finger pointing straight away from the
+    /// wrist (along -y), its first bone in line with wrist → base, and the
+    /// next two bones each turned `bend` degrees further (toward +z). So
+    /// every chain bends by `bend` at 2 joints. (Fingers share one line; only
+    /// angles matter.)
+    fn world_hand(bend: f32) -> Hand {
+        let mut h = hand(0.0);
+        h.world[landmark::WRIST] = [0.0, 0.0, 0.0];
+        for chain in FINGER_CHAINS {
+            let mut p = [0.0, -0.05, 0.0];
+            h.world[chain[0]] = p;
+            for (k, &i) in chain[1..].iter().enumerate() {
+                let dir = (k as f32 * bend).to_radians();
+                p = [0.0, p[1] - 0.03 * dir.cos(), p[2] + 0.03 * dir.sin()];
+                h.world[i] = p;
+            }
+        }
+        h
+    }
+
+    /// A flat right hand as the model sees it in an upright crop: palm toward
+    /// the camera, fingers up (crop -y), index knuckle on the image's right.
+    fn flat_right_hand(up: (f32, f32)) -> Hand {
+        let mut h = hand(0.0);
+        h.roi.up = up;
+        h.world[landmark::WRIST] = [0.0, 0.0, 0.0];
+        h.world[landmark::INDEX_MCP] = [0.02, -0.08, 0.0];
+        h.world[landmark::MIDDLE_MCP] = [0.0, -0.09, 0.0];
+        h.world[landmark::PINKY_MCP] = [-0.03, -0.07, 0.0];
+        h
+    }
+
+    #[test]
+    fn palm_rotation_is_in_the_body_frame() {
+        let close = |a: [f32; 3], b: [f32; 3]| a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-4);
+        // Upright crop: fingers up, and for a right hand z points out of the
+        // palm, toward the camera = forward = -z.
+        let q = flat_right_hand((0.0, -1.0)).palm_rotation().unwrap();
+        assert!(close(quat::rotate(q, [0.0, 1.0, 0.0]), [0.0, 1.0, 0.0]));
+        assert!(close(quat::rotate(q, [0.0, 0.0, 1.0]), [0.0, 0.0, -1.0]));
+        // The forearm points to the image's right (crop turned): the fingers
+        // point to the image's right = the person's left (-x).
+        let q = flat_right_hand((1.0, 0.0)).palm_rotation().unwrap();
+        assert!(close(quat::rotate(q, [0.0, 1.0, 0.0]), [-1.0, 0.0, 0.0]));
+        assert!(close(quat::rotate(q, [0.0, 0.0, 1.0]), [0.0, 0.0, -1.0]));
+    }
+
+    #[test]
+    fn finger_curls_follow_the_joint_angles() {
+        let open = world_hand(0.0).finger_curls();
+        assert!(open.iter().all(|&c| c == 0.0), "{open:?}");
+        // 40° at 2 joints = 80° in total, for fingers and thumb alike.
+        let bent = world_hand(40.0).finger_curls();
+        let finger = (80.0 - CURL_OPEN_DEG[1]) / (CURL_FIST_DEG[1] - CURL_OPEN_DEG[1]);
+        assert!((bent[1] - finger).abs() < 1e-3, "{bent:?}");
+        let thumb = (80.0 - CURL_OPEN_DEG[0]) / (CURL_FIST_DEG[0] - CURL_OPEN_DEG[0]);
+        assert!((bent[0] - thumb).abs() < 1e-3, "{bent:?}");
+        let fist = world_hand(120.0).finger_curls();
+        assert!(fist.iter().all(|&c| c == 1.0), "{fist:?}");
     }
 
     #[test]

@@ -14,7 +14,7 @@ use std::{
 
 use anyhow::{Result, bail};
 
-use crate::vr::{CalibrationEvent, HandPlacer, VrSender};
+use crate::vr::{CalibrationEvent, HandPlacer, HandShape, VrSender};
 use crate::{
     angles::Side,
     gamepad::{GamepadState, VirtualGamepad},
@@ -118,6 +118,9 @@ pub struct Shared {
     pub body_height: f32,
     /// Scale of the hands' sideways distance (1.0 = as measured).
     pub vr_width_scale: f32,
+    /// Assumed delay inside the camera (before the app gets the image), in
+    /// milliseconds; added to the measured processing time for prediction.
+    pub vr_prediction_ms: f32,
     /// The hand positions last sent to the driver (meters, body frame).
     pub vr_hands: crate::vr::HandPositions,
 }
@@ -412,11 +415,21 @@ fn capture_loop(
             } else {
                 1.75
             };
-            let hands = pose.as_ref().map_or([None; 2], |p| {
+            let positions = pose.as_ref().map_or([None; 2], |p| {
                 placer.place(p, body_height, s.vr_width_scale)
             });
-            s.vr_hands = hands;
-            if let Err(e) = v.send(hands, save_facing, dt) {
+            s.vr_hands = positions;
+            let shapes = std::array::from_fn(|i| {
+                hands
+                    .iter()
+                    .find(|h| h.side as usize == i && h.found())
+                    .map(|h| HandShape {
+                        curls: h.finger_curls(),
+                        rotation: h.palm_rotation(),
+                    })
+            });
+            let latency = now.elapsed().as_secs_f32() + s.vr_prediction_ms / 1000.0;
+            if let Err(e) = v.send(positions, shapes, save_facing, dt, latency) {
                 s.vr_status = Some(format!("VR error: {e:#}"));
                 vr = None;
             }

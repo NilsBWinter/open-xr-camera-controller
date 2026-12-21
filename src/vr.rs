@@ -25,12 +25,13 @@ use anyhow::{Context, Result};
 
 use crate::angles::Side;
 use crate::pose::{Joint, Keypoint, MIN_SCORE, Pose};
+use crate::quat::{self, Quat};
 use crate::signals::body_unit;
 
 /// Must match `vr-driver/src/driver.cpp`.
 pub const PORT: u16 = 41700;
 const MAGIC: &[u8; 4] = b"OXRC";
-const VERSION: u8 = 1;
+const VERSION: u8 = 4;
 const FLAG_CALIBRATE_FACING: u8 = 1;
 
 /// Torso length (shoulder center to hip center) per body height. Average
@@ -73,11 +74,30 @@ const CAMERA_HFOV_DEG: f32 = 65.0;
 /// Hands are never placed closer to the camera than this share of the
 /// body's distance (keeps the perspective correction finite).
 const MAX_DEPTH_SHARE: f32 = 0.7;
+/// A hand missing for at most this long (seconds) keeps its last position:
+/// the pose model drops a wrist for single frames, and a VR hand that
+/// blinks out and back is very disturbing (user test 2026-12-21).
+const POSITION_HOLD: f32 = 0.4;
 /// Smoothing of the sent velocity (0..1, share of the newest sample).
 const VELOCITY_SMOOTHING: f32 = 0.5;
 
 /// Both hands relative to the head, meters, body frame; index `Side as usize`.
 pub type HandPositions = [Option<[f32; 3]>; 2];
+/// What the hand model saw of one hand.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HandShape {
+    /// Finger curl: thumb, index, middle, ring, little; 0 straight .. 1 fist.
+    pub curls: [f32; 5],
+    /// Palm rotation in the body frame with OpenVR axes (see
+    /// [`crate::hand::Hand::palm_rotation`]); None if it couldn't be built.
+    pub rotation: Option<Quat>,
+}
+/// Per hand, when the hand model found it; index `Side as usize`.
+pub type HandShapes = [Option<HandShape>; 2];
+/// Smoothing of the finger curls and the rotation (0..1, share of the
+/// newest value).
+const CURL_SMOOTHING: f32 = 0.5;
+const ROTATION_SMOOTHING: f32 = 0.5;
 
 /// Turns poses into hand positions; measures the arm lengths in a T-pose
 /// calibration. Keep one per person.
@@ -359,7 +379,15 @@ pub struct VrSender {
     socket: UdpSocket,
     seq: u32,
     last: HandPositions,
+    /// Whether `last` was measured (not held over a dropout).
+    last_measured: [bool; 2],
+    /// The last measured position and how long the hand has been missing.
+    seen: HandPositions,
+    missing_for: [f32; 2],
     velocity: [[f32; 3]; 2],
+    /// Smoothed hand shapes; None until a hand was seen. The rotation
+    /// stays None until one could be built.
+    shapes: HandShapes,
 }
 
 impl VrSender {
@@ -372,17 +400,62 @@ impl VrSender {
             socket,
             seq: 0,
             last: [None; 2],
+            last_measured: [false; 2],
+            seen: [None; 2],
+            missing_for: [0.0; 2],
             velocity: [[0.0; 3]; 2],
+            shapes: [None; 2],
         })
     }
 
-    /// Sends the current hands. `calibrate` asks the driver to save the
-    /// headset's current direction as "facing the camera". `dt` is the time
-    /// since the previous call, for the velocity.
-    pub fn send(&mut self, hands: HandPositions, calibrate: bool, dt: f32) -> Result<()> {
+    /// Sends the current hand positions and shapes (a hand the hand model
+    /// didn't find keeps its last shape in the driver). `calibrate` asks the
+    /// driver to save the headset's current direction as "facing the
+    /// camera". `dt` is the time since the previous call, for the velocity.
+    /// `latency` (seconds) is how old the data is: from the camera taking
+    /// the image to now; SteamVR predicts the hands forward by that much.
+    pub fn send(
+        &mut self,
+        hands: HandPositions,
+        shapes: HandShapes,
+        calibrate: bool,
+        dt: f32,
+        latency: f32,
+    ) -> Result<()> {
+        let mut fresh = [false; 2];
         for i in 0..2 {
+            if let Some(new) = shapes[i] {
+                fresh[i] = true;
+                let smoothed = self.shapes[i].get_or_insert(new);
+                for k in 0..5 {
+                    smoothed.curls[k] += (new.curls[k] - smoothed.curls[k]) * CURL_SMOOTHING;
+                }
+                smoothed.rotation = match (smoothed.rotation, new.rotation) {
+                    (Some(old), Some(new)) => Some(quat::nlerp(old, new, ROTATION_SMOOTHING)),
+                    (old, new) => new.or(old),
+                };
+            }
+        }
+        // Bridge short dropouts with the last measured position.
+        let mut hands = hands;
+        let mut measured = [false; 2];
+        for i in 0..2 {
+            if let Some(p) = hands[i] {
+                measured[i] = true;
+                self.seen[i] = Some(p);
+                self.missing_for[i] = 0.0;
+            } else {
+                self.missing_for[i] += dt;
+                if self.missing_for[i] <= POSITION_HOLD {
+                    hands[i] = self.seen[i];
+                }
+            }
+        }
+        for i in 0..2 {
+            // Only between two measured positions: a held one isn't motion.
+            let both_measured = measured[i] && self.last_measured[i];
             self.velocity[i] = match (hands[i], self.last[i]) {
-                (Some(now), Some(before)) if dt > 0.0 => {
+                (Some(now), Some(before)) if dt > 0.0 && both_measured => {
                     let mut v = self.velocity[i];
                     for k in 0..3 {
                         let sample = (now[k] - before[k]) / dt;
@@ -390,13 +463,15 @@ impl VrSender {
                     }
                     v
                 }
-                _ => [0.0; 3], // just appeared or lost: no motion to extrapolate
+                _ => [0.0; 3], // just appeared, held or lost: nothing to extrapolate
             };
         }
         self.last = hands;
+        self.last_measured = measured;
         self.seq = self.seq.wrapping_add(1);
         let flags = if calibrate { FLAG_CALIBRATE_FACING } else { 0 };
-        let packet = encode(self.seq, flags, &hands, &self.velocity);
+        let shapes = std::array::from_fn(|i| self.shapes[i].filter(|_| fresh[i]));
+        let packet = encode(self.seq, flags, latency, &hands, &self.velocity, &shapes);
         // Nobody listening (SteamVR closed) is fine for UDP on localhost,
         // except that Linux may report the refusal on the next send.
         match self.socket.send(&packet) {
@@ -408,24 +483,40 @@ impl VrSender {
 }
 
 /// The wire format: little-endian, packed (see `Packet` in driver.cpp).
-fn encode(seq: u32, flags: u8, hands: &HandPositions, velocity: &[[f32; 3]; 2]) -> Vec<u8> {
+fn encode(
+    seq: u32,
+    flags: u8,
+    latency: f32,
+    hands: &HandPositions,
+    velocity: &[[f32; 3]; 2],
+    shapes: &HandShapes,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(PACKET_SIZE);
     out.extend_from_slice(MAGIC);
     out.push(VERSION);
     out.push(flags);
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&seq.to_le_bytes());
-    for (hand, vel) in hands.iter().zip(velocity) {
+    out.extend_from_slice(&latency.to_le_bytes());
+    for ((hand, vel), shape) in hands.iter().zip(velocity).zip(shapes) {
+        let rotation = shape.and_then(|s| s.rotation);
         out.push(hand.is_some() as u8);
-        out.extend_from_slice(&[0; 3]);
-        for v in hand.unwrap_or_default().iter().chain(vel) {
+        out.push(shape.is_some() as u8);
+        out.push(rotation.is_some() as u8);
+        out.push(0);
+        let values = hand.unwrap_or_default();
+        let curls = shape.map_or([0.0; 5], |s| s.curls);
+        let rotation = rotation.unwrap_or([1.0, 0.0, 0.0, 0.0]);
+        for v in values.iter().chain(vel).chain(&curls).chain(&rotation) {
             out.extend_from_slice(&v.to_le_bytes());
         }
     }
     out
 }
 
-const PACKET_SIZE: usize = 12 + 2 * 28;
+/// Header 16 bytes (magic, version, flags, reserved, seq, latency); per hand:
+/// 4 flag bytes, position, velocity, 5 curls, rotation quaternion (w, x, y, z).
+const PACKET_SIZE: usize = 16 + 2 * 64;
 
 #[cfg(test)]
 mod tests {
@@ -437,18 +528,31 @@ mod tests {
         let p = encode(
             7,
             1,
+            0.08,
             &[None, Some([1.0, 2.0, 3.0])],
             &[[0.0; 3], [4.0, 5.0, 6.0]],
+            &[
+                None,
+                Some(HandShape {
+                    curls: [0.1, 0.2, 0.3, 0.4, 0.5],
+                    rotation: Some([0.5, 0.5, -0.5, 0.5]),
+                }),
+            ],
         );
         assert_eq!(p.len(), PACKET_SIZE);
         assert_eq!(&p[..4], b"OXRC");
         assert_eq!((p[4], p[5]), (VERSION, 1));
         assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 7);
-        assert_eq!(p[12], 0, "left missing");
-        assert_eq!(p[40], 1, "right valid");
+        assert_eq!(f32::from_le_bytes(p[12..16].try_into().unwrap()), 0.08);
+        assert_eq!(&p[16..19], [0, 0, 0], "left missing");
+        let right = 16 + 64;
+        assert_eq!(&p[right..right + 3], [1, 1, 1], "right valid");
         let f = |at: usize| f32::from_le_bytes(p[at..at + 4].try_into().unwrap());
-        assert_eq!([f(44), f(48), f(52)], [1.0, 2.0, 3.0]);
-        assert_eq!([f(56), f(60), f(64)], [4.0, 5.0, 6.0]);
+        let floats = |from: usize, n: usize| (0..n).map(|k| f(from + 4 * k)).collect::<Vec<_>>();
+        assert_eq!(floats(right + 4, 3), [1.0, 2.0, 3.0]);
+        assert_eq!(floats(right + 16, 3), [4.0, 5.0, 6.0]);
+        assert_eq!(floats(right + 28, 5), [0.1, 0.2, 0.3, 0.4, 0.5]);
+        assert_eq!(floats(right + 48, 4), [0.5, 0.5, -0.5, 0.5]);
     }
 
     /// A placer that already knows the test pose's arm lengths
@@ -632,9 +736,67 @@ mod tests {
     #[test]
     fn velocity_starts_at_zero_and_follows_movement() {
         let mut s = VrSender::new().unwrap();
-        s.send([Some([0.0; 3]), None], false, 0.033).unwrap();
+        s.send([Some([0.0; 3]), None], [None; 2], false, 0.033, 0.0)
+            .unwrap();
         assert_eq!(s.velocity[0], [0.0; 3]);
-        s.send([Some([0.1, 0.0, 0.0]), None], false, 0.1).unwrap();
+        s.send([Some([0.1, 0.0, 0.0]), None], [None; 2], false, 0.1, 0.0)
+            .unwrap();
         assert!((s.velocity[0][0] - 0.5).abs() < 1e-4, "{:?}", s.velocity[0]);
+    }
+
+    #[test]
+    fn short_dropouts_keep_the_last_position_without_motion() {
+        let mut s = VrSender::new().unwrap();
+        let at = |x: f32| [Some([x, 0.0, 0.0]), None];
+        s.send(at(0.0), [None; 2], false, 0.1, 0.0).unwrap();
+        s.send(at(0.1), [None; 2], false, 0.1, 0.0).unwrap();
+        assert!(s.velocity[0][0] > 0.0);
+        // Lost for 0.3 s: still sent at the last position, not moving.
+        for _ in 0..3 {
+            s.send([None; 2], [None; 2], false, 0.1, 0.0).unwrap();
+            assert_eq!(s.last[0], Some([0.1, 0.0, 0.0]));
+            assert_eq!(s.velocity[0], [0.0; 3]);
+        }
+        // Back: no velocity jump from the held position.
+        s.send(at(0.5), [None; 2], false, 0.1, 0.0).unwrap();
+        assert_eq!(s.velocity[0], [0.0; 3]);
+        // Lost for longer than the hold: reported missing.
+        for _ in 0..5 {
+            s.send([None; 2], [None; 2], false, 0.1, 0.0).unwrap();
+        }
+        assert_eq!(s.last[0], None);
+    }
+
+    #[test]
+    fn shapes_are_smoothed_and_kept_when_the_hand_is_lost() {
+        let shape = |curl: f32, rotation| HandShape {
+            curls: [curl; 5],
+            rotation,
+        };
+        let turned = [0.0, 0.0, 1.0, 0.0]; // 180° about y
+        let mut s = VrSender::new().unwrap();
+        s.send([None; 2], [Some(shape(0.0, None)), None], false, 0.033, 0.0)
+            .unwrap();
+        s.send(
+            [None; 2],
+            [Some(shape(1.0, Some(turned))), None],
+            false,
+            0.033,
+            0.0,
+        )
+        .unwrap();
+        let kept = s.shapes[0].unwrap();
+        assert_eq!(kept.curls, [CURL_SMOOTHING; 5]);
+        assert_eq!(kept.rotation, Some(turned), "first rotation taken as is");
+        s.send([None; 2], [Some(shape(1.0, None)), None], false, 0.033, 0.0)
+            .unwrap();
+        assert_eq!(
+            s.shapes[0].unwrap().rotation,
+            Some(turned),
+            "kept without a new one"
+        );
+        s.send([None; 2], [None; 2], false, 0.033, 0.0).unwrap();
+        assert!(s.shapes[0].is_some(), "kept while the hand is lost");
+        assert_eq!(s.shapes[1], None);
     }
 }

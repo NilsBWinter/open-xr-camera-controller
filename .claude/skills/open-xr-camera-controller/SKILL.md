@@ -81,11 +81,11 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 | 5a | Driver skeleton: `vr-driver/` C++ driver adds two controllers at a fixed pose; `scripts/register-vr-driver.sh` | done: loads in the snap SteamVR, both controller icons green (user-checked 2026-12-21) |
 | 5b | App → driver UDP link: hand positions → controller poses, relative to the HMD (or a fixed head). Part 1: `src/vr.rs` sends both hands (body frame, meters) + velocity to `127.0.0.1:41700`; driver places them at the HMD's raw pose, turned by the saved facing yaw, grip pitched 65° down. Part 2: depth from arm foreshortening with a T-pose **Calibrate** button (7 s countdown, 1 s measure; arm lengths + facing yaw), dead zone, averaged body unit, smoothing, perspective correction; UI: 🥽 VR output, Height, Width, Calibrate, "forward L/R" in the status bar | done, user-tested 2026-12-21: controllers at the sides with hanging arms, facing front, move forward when reaching, no shaking. Forward reach probably short (log: T-pose upper arm 0.44 vs 0.50–0.59 in other poses) |
 | 5c | Inputs: Index-like input profile ("knuckles"), grip/trigger from hand openness, buttons via presets | planned |
-| 5d | Hands instead of controllers: skeletal input (31 bones/hand, `/input/skeleton/left|right`) with finger curl from the hand landmarks blended between open and fist poses, plus hand orientation from forearm + palm. User asked 2026-12-21 for tracked hands as a controller alternative; order agreed: 5b depth → 5d hands → 5c inputs (curl also gives grip/trigger) | next |
+| 5d | Hands instead of controllers (user request 2026-12-21; order agreed: 5b depth → 5d hands → 5c inputs). Part 1: finger curl per finger from the hand model's **3D world landmarks** (joint angles; `Hand::finger_curls`), smoothed, sent in wire v2; driver fills the SteamVR hand skeleton + `/input/finger/*`, presents as Index (`knuckles`). Part 2: palm rotation from the world landmarks (`Hand::palm_rotation`, crop rotation undone, camera → body frame with OpenVR axes); the driver builds the same palm frame (`quat::palm_frame` ↔ `PalmFrame`) from the skeleton in controller space and aligns controller rotation + skeleton wrist to the real palm/wrist (wire v3). Short dropouts (≤ 0.4 s) hold the last position. Prediction: each packet carries the data age (capture → send + "Prediction" setting, default 50 ms; wire v4), driver sets `poseTimeOffset` (≤ 0.25 s) | part 1 + 2 user-tested 2026-12-21 in Aperture Hand Lab: fingers follow (left better than right), rotation works, no flicker after the hold, 50 ms prediction feels best. Open: position "a bit off" (check after a proper camera placement, see 8); rotation not predicted (no angular velocity) |
 | 6 | Tracking-data API for other apps (e.g. OSC/UDP or WebSocket) | idea |
 | 7a | Mapping profiles: TOML files per game, picker + ⟳ reload + "Save copy" in the toolbar, last profile remembered, live switch without reconnecting the gamepad | done: v0.13.0 (`feature/mapping-profiles`), user-tested 2026-12-21 |
 | 7b | Mapping editor in the UI + preset management (user request): "✏ Edit" in the Controls panel (target ← signal, Button/Axis, numbers, 🗑, ↺ back to original, + Add, live apply), 💾 Save / Save as new preset… / ↶ Revert; locked "🔒 Default (original)"; ⋯ menu New/Rename/Delete | done: v0.14.0 (`feature/mapping-editor`), user-tested 2026-12-21 |
-| 8 | **Placement guide / setup calibration:** help the person stand where tracking works well. Ideas: check that the needed joints are visible with a margin to the frame edges, body height in a good range (not too close/far), roughly centered; show live guidance on the video ("step back", "move left", target outline, green when good); optionally a short setup wizard that also sets the center (`Calibration`) and later per-person ranges | planned (user idea 2026-12-20) |
+| 8 | **Placement guide / setup calibration:** help the person stand where tracking works well. Ideas: check that the needed joints are visible with a margin to the frame edges, body height in a good range (not too close/far), roughly centered; show live guidance on the video ("step back", "move left", target outline, green when good); optionally a short setup wizard that also sets the center (`Calibration`) and later per-person ranges . **Addition (user, 2026-12-21):** during VR calibration, show the person when they stand in the best position, square/parallel to the camera (e.g. from left/right shoulder and hip symmetry and depth), since a turned camera or body skews the hands | planned (user idea 2026-12-20) |
 
 ## Architecture
 
@@ -122,9 +122,12 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - **`vr-driver/`** (C++17, built by `make -C vr-driver`, also run by `scripts/register-vr-driver.sh`): SteamVR driver
   `oxr_camera`. `src/driver.cpp` = `HmdDriverFactory` → `Provider` (IServerTrackedDeviceProvider_004) → two
   `Controller`s (ITrackedDeviceServerDriver_005, serials `oxr_camera_left/right`, role hint, render model borrowed
-  from `{indexcontroller}valve_controller_knu_1_0_left/right`, input profile
-  `{oxr_camera}/input/oxr_camera_controller_profile.json`); poses pushed in `RunFrame`. Driver folder
-  `vr-driver/oxr_camera/` (`driver.vrdrivermanifest` with `alwaysActivate`, `resources/`, built
+  from `{indexcontroller}valve_controller_knu_1_0_left/right`, **controller type `knuckles` + Valve's input profile
+  `{indexcontroller}/input/index_controller_profile.json`** since 5d); poses, hand skeleton
+  (`/input/skeleton/left|right`) and `/input/finger/*` pushed in `RunFrame`. Skeleton bones from Valve's
+  handskeletonsimulation sample, vendored unchanged in `vr-driver/third_party/openvr_samples/` (BSD, compiled with
+  `-w`). Wire format v2 (`src/vr.rs` ↔ `Packet`): per hand valid, fingers_valid, pos, vel, 5 curls. Driver folder
+  `vr-driver/oxr_camera/` (`driver.vrdrivermanifest` with `alwaysActivate`, built
   `bin/linux64/driver_oxr_camera.so`, git-ignored). Valve header vendored in `vr-driver/third_party/openvr/`
   (`openvr_driver.h` SDK 2.18.4 + BSD LICENSE), included with `-isystem` (its own warnings). Linked with
   `-static-libstdc++ -static-libgcc`; still needs glibc 2.38 (fine: the Steam snap's base core26 has 2.43). Keep it
@@ -323,6 +326,19 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   level and out, hips visible; median; plausibility check), averaged body unit, dead zone `DEPTH_MARGIN` 0.25,
   smoothing. MoveNet arm segments are shorter relative to the torso than anatomy tables (0.50 + 0.47 torso lengths,
   not 0.64 + 0.50). Replay a recorded log offline in Python to tune constants before asking for a new live test.
+- **Hand skeletons (5d, 2026-12-21):** SteamVR itself (dashboard, compositor) **never draws skeletal hands**, not
+  even for real Index controllers; only apps with skeletal input do (SteamVR Home is Windows-only). Apps also bind
+  input only for controller types they know: our own type logged "has no configured binding", so the driver presents
+  as Index (`knuckles`). Test app: **Aperture Hand Lab** (free, Valve, via Proton) shows the hands. Real Index
+  controllers must be off then. The hand model's 4th output (`Identity_3`, 63 floats) holds 3D world landmarks in
+  meters (used for curl: distance- and facing-independent); see `print_model_io` (ignored test).
+- **VR latency (2026-12-21):** camera 30 fps (33 ms/frame, p90 42 ms), processing ≈ 12 ms, plus the webcam's internal
+  delay; hands felt laggy until SteamVR was told the data age (`poseTimeOffset`) so it predicts with the velocity.
+  User found 50 ms assumed camera delay best. A VR hand that blinks (pose model drops a wrist for single frames) is
+  very disturbing: always bridge short dropouts instead of reporting "not tracked".
+- **Skeleton geometry (Valve sample, open hand, controller space, left):** wrist (−0.034, 0.037, 0.165), knuckles
+  ~10 cm toward −z, index tip near the origin; right = mirrored x. Bones are parent-relative; finger bases
+  (`*Finger0`, `Thumb0`) hang off the wrist.
 - **Index controller render model axes:** in `valve_controller_knu_1_0_*` the origin is at the top of the ring and the
   grip runs toward **+z** (0.02…0.20 m). With an unrotated pose it lies flat, grip pointing back into the body
   ("faces backwards"); the driver pitches it 65° about x so the grip points down.
