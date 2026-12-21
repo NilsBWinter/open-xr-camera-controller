@@ -1,0 +1,7 @@
+{
+	"alwaysActivate": true,
+	"name": "oxr_camera",
+	"directory": "",
+	"resourceOnly": false,
+	"hmd_presence": []
+}

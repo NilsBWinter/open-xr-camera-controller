@@ -30,3 +30,6 @@ rustc-ice-*.txt
 
 # Downloaded ML models (see scripts/download-models.sh)
 /models/
+
+# Built SteamVR driver (make -C vr-driver)
+/vr-driver/oxr_camera/bin/
