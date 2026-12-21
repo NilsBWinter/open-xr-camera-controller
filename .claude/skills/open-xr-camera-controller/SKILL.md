@@ -79,9 +79,9 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 | 4b | Menu buttons: Start = both arms raised, held 1 s (generic button hold time); Back = arms crossed at the chest, held 1 s. First real game test (Godot demo) 2026-12-20 found the corrupt-frame freeze (fixed v0.7.1) and the missing Start | done: Start v0.8.0 (`feature/start-gesture`, user-tested in the game), Back v0.9.0 (`feature/back-gesture`) |
 | 5 | Output: VR controllers (Valve Index style) via our own SteamVR/OpenVR driver fed by the app over local UDP. User choices 2026-12-21: **support both** headset-on (hands relative to the Index HMD) and no-headset (fixed space); **thin C++ driver**, all logic in Rust | in progress (`feature/vr-driver`) |
 | 5a | Driver skeleton: `vr-driver/` C++ driver adds two controllers at a fixed pose; `scripts/register-vr-driver.sh` | done: loads in the snap SteamVR, both controller icons green (user-checked 2026-12-21) |
-| 5b | App → driver UDP link: hand positions (2D + estimated depth) → controller poses, relative to the HMD or a fixed head. Part 1: `src/vr.rs` sends both hands (body frame, meters, fixed depth 0.3 m) + velocity to `127.0.0.1:41700`; driver places them at the HMD's raw pose, rotated by the yaw saved with "Face camera"; UI: 🥽 VR output, Height, Width (sideways scale), Face camera | part 1 user-tested 2026-12-21: controllers follow the hands; sideways overshoot fixed with Width; remaining one-sided offset came from a turned camera. Part 2 (depth) planned |
+| 5b | App → driver UDP link: hand positions → controller poses, relative to the HMD (or a fixed head). Part 1: `src/vr.rs` sends both hands (body frame, meters) + velocity to `127.0.0.1:41700`; driver places them at the HMD's raw pose, turned by the saved facing yaw, grip pitched 65° down. Part 2: depth from arm foreshortening with a T-pose **Calibrate** button (7 s countdown, 1 s measure; arm lengths + facing yaw), dead zone, averaged body unit, smoothing, perspective correction; UI: 🥽 VR output, Height, Width, Calibrate, "forward L/R" in the status bar | done, user-tested 2026-12-21: controllers at the sides with hanging arms, facing front, move forward when reaching, no shaking. Forward reach probably short (log: T-pose upper arm 0.44 vs 0.50–0.59 in other poses) |
 | 5c | Inputs: Index-like input profile ("knuckles"), grip/trigger from hand openness, buttons via presets | planned |
-| 5d | Hand orientation from the forearm, finger curl (skeletal input) | idea |
+| 5d | Hands instead of controllers: skeletal input (31 bones/hand, `/input/skeleton/left|right`) with finger curl from the hand landmarks blended between open and fist poses, plus hand orientation from forearm + palm. User asked 2026-12-21 for tracked hands as a controller alternative; order agreed: 5b depth → 5d hands → 5c inputs (curl also gives grip/trigger) | next |
 | 6 | Tracking-data API for other apps (e.g. OSC/UDP or WebSocket) | idea |
 | 7a | Mapping profiles: TOML files per game, picker + ⟳ reload + "Save copy" in the toolbar, last profile remembered, live switch without reconnecting the gamepad | done: v0.13.0 (`feature/mapping-profiles`), user-tested 2026-12-21 |
 | 7b | Mapping editor in the UI + preset management (user request): "✏ Edit" in the Controls panel (target ← signal, Button/Axis, numbers, 🗑, ↺ back to original, + Add, live apply), 💾 Save / Save as new preset… / ↶ Revert; locked "🔒 Default (original)"; ⋯ menu New/Rename/Delete | done: v0.14.0 (`feature/mapping-editor`), user-tested 2026-12-21 |
@@ -312,8 +312,20 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - **Hands overshoot sideways in VR (2D → 3D):** the camera sees hands in front of the body enlarged *about the image
   center* (perspective), so x measured from the shoulder center is too big; a one-sided offset appears when the person
   isn't centered or the camera is turned (user test 2026-12-21: camera on a tripod turned a bit, little room). The
-  Width setting (`vr-width-scale`, default 100 %) is a stopgap; a proper fix needs the depth estimate (5b part 2) and a
-  perspective correction about the image center, plus a placement guide (roadmap 8) to stand centered and square.
+  Width setting (`vr-width-scale`, default 100 %) remains as a fine-tune; 5b part 2 corrects perspective about the image
+  center with the estimated depth (assumed webcam HFOV 65°); a placement guide (roadmap 8) would help to stand centered.
+- **VR depth from a 2D camera (5b part 2, logs 2026-12-21, `OXR_VR_LOG=<file.csv>` writes per hand and frame: body
+  unit, seen/calibrated segment lengths, scores, x, y, forward):** depth = sqrt(L² − seen²) per arm segment is very
+  sensitive to the scale. **Don't learn arm lengths while the person moves:** a running maximum, and even a slow
+  high-percentile tracker, drifted up to +30 %, because the body unit (torso px) varies ±15 % with posture (shrug,
+  lean, arms raised) and is a shoulder-width guess when the hips are out of view (close to the camera: 240 vs 155 px).
+  Result: hands 0.4 m in front with hanging arms. Fix: explicit **T-pose calibration** (only frames with both arms
+  level and out, hips visible; median; plausibility check), averaged body unit, dead zone `DEPTH_MARGIN` 0.25,
+  smoothing. MoveNet arm segments are shorter relative to the torso than anatomy tables (0.50 + 0.47 torso lengths,
+  not 0.64 + 0.50). Replay a recorded log offline in Python to tune constants before asking for a new live test.
+- **Index controller render model axes:** in `valve_controller_knu_1_0_*` the origin is at the top of the ring and the
+  grip runs toward **+z** (0.02…0.20 m). With an unrotated pose it lies flat, grip pointing back into the body
+  ("faces backwards"); the driver pitches it 65° about x so the grip points down.
 - **"3D Camera: eTronVideo" is the Valve Index headset's front camera** (USB 28de:2400), not a separate camera.
 - **Index HMD standby:** lying still, the headset enters standby; once its USB HID devices then errored and SteamVR
   showed it "off" until woken/restarted. Not related to our driver.

@@ -585,10 +585,11 @@ impl eframe::App for App {
                         settings::save_vr_width_scale(self.vr_width_scale);
                     }
                     if ui
-                        .button("Face camera")
+                        .button("Calibrate")
                         .on_hover_text(
-                            "Look straight at the camera with the headset on, then click: \
-                             saves which way \"toward the camera\" is in VR",
+                            "Click, then within 7 s stand facing the camera (headset on) \
+                             with both arms stretched out sideways for a second: measures \
+                             your arm lengths and saves which way \"toward the camera\" is",
                         )
                         .clicked()
                     {
@@ -628,6 +629,31 @@ impl eframe::App for App {
                         Some(v) => {
                             ui.label("|");
                             ui.colored_label(Color32::from_rgb(60, 220, 90), v);
+                            let forward = |h: Option<[f32; 3]>| {
+                                h.map_or("–".to_owned(), |h| format!("{:.2} m", h[2]))
+                            };
+                            ui.label(format!(
+                                "forward L {} R {}",
+                                forward(s.vr_hands[0]),
+                                forward(s.vr_hands[1])
+                            ))
+                            .on_hover_text(
+                                "Estimated distance of each hand in front of your shoulders",
+                            );
+                            match &s.vr_calibration {
+                                Some(c) if c.contains("failed") => {
+                                    ui.colored_label(Color32::RED, c);
+                                }
+                                Some(c) => {
+                                    ui.colored_label(Color32::from_rgb(230, 190, 60), c);
+                                }
+                                None => {
+                                    ui.colored_label(
+                                        Color32::from_rgb(230, 190, 60),
+                                        "not calibrated: click Calibrate",
+                                    );
+                                }
+                            }
                         }
                         None => {}
                     }

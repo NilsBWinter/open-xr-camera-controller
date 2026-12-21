@@ -14,7 +14,7 @@ use std::{
 
 use anyhow::{Result, bail};
 
-use crate::vr::VrSender;
+use crate::vr::{CalibrationEvent, HandPlacer, VrSender};
 use crate::{
     angles::Side,
     gamepad::{GamepadState, VirtualGamepad},
@@ -109,13 +109,17 @@ pub struct Shared {
     pub vr_enabled: bool,
     /// VR output state or error, while enabled.
     pub vr_status: Option<String>,
-    /// One-shot from the UI: the driver saves the headset's direction as
-    /// "facing the camera" with the next packet.
+    /// One-shot from the UI: start a T-pose calibration (arm lengths, and
+    /// the headset's direction as "facing the camera").
     pub vr_calibrate: bool,
+    /// Calibration progress or result, for the UI.
+    pub vr_calibration: Option<String>,
     /// The person's height in meters (scales hand positions); 0 = unset.
     pub body_height: f32,
     /// Scale of the hands' sideways distance (1.0 = as measured).
     pub vr_width_scale: f32,
+    /// The hand positions last sent to the driver (meters, body frame).
+    pub vr_hands: crate::vr::HandPositions,
 }
 
 /// Runs a capture loop on its own thread until dropped.
@@ -263,6 +267,8 @@ fn capture_loop(
     let mut gamepad_enabled = false;
     let mut vr_enabled = false;
     let mut vr: Option<VrSender> = None;
+    // Kept while VR output is switched off and on: holds the calibration.
+    let mut placer = HandPlacer::with_log();
     let mut signal_log = SignalLog::from_env();
     let mut frame_dump = crate::debug_dump::DumpDir::from_env("OXR_FRAME_DIR");
 
@@ -375,6 +381,7 @@ fn capture_loop(
             vr_enabled = s.vr_enabled;
             vr = None;
             s.vr_status = None;
+            s.vr_hands = [None; 2];
             if vr_enabled {
                 match VrSender::new() {
                     Ok(v) => {
@@ -386,16 +393,30 @@ fn capture_loop(
             }
         }
         if let Some(v) = &mut vr {
+            if std::mem::take(&mut s.vr_calibrate) {
+                placer.start_calibration();
+            }
+            let mut save_facing = false;
+            match placer.calibrate(pose.as_ref(), dt) {
+                Some(CalibrationEvent::Progress(m) | CalibrationEvent::Failed(m)) => {
+                    s.vr_calibration = Some(m);
+                }
+                Some(CalibrationEvent::Done(m)) => {
+                    s.vr_calibration = Some(m);
+                    save_facing = true;
+                }
+                None => {}
+            }
             let body_height = if s.body_height > 0.0 {
                 s.body_height
             } else {
                 1.75
             };
             let hands = pose.as_ref().map_or([None; 2], |p| {
-                crate::vr::hand_positions(p, body_height, s.vr_width_scale)
+                placer.place(p, body_height, s.vr_width_scale)
             });
-            let calibrate = std::mem::take(&mut s.vr_calibrate);
-            if let Err(e) = v.send(hands, calibrate, dt) {
+            s.vr_hands = hands;
+            if let Err(e) = v.send(hands, save_facing, dt) {
                 s.vr_status = Some(format!("VR error: {e:#}"));
                 vr = None;
             }

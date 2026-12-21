@@ -73,6 +73,27 @@ HmdQuaternion_t YawQuaternion(double yaw) {
     return {std::cos(yaw / 2), 0.0, std::sin(yaw / 2), 0.0};
 }
 
+// Rotation about the sideways (x) axis.
+HmdQuaternion_t PitchQuaternion(double pitch) {
+    return {std::cos(pitch / 2), std::sin(pitch / 2), 0.0, 0.0};
+}
+
+// a then b in a's frame: a * b.
+HmdQuaternion_t Multiply(const HmdQuaternion_t &a, const HmdQuaternion_t &b) {
+    return {
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    };
+}
+
+// The Index controller model's grip runs from its origin (top of the ring)
+// toward +z, i.e. straight back with no rotation. Tilting it by this pitch
+// about x points the grip down and a little back, like holding it with the
+// forearm forward. Fixed until the hand's orientation is tracked (step 5d).
+constexpr double kGripPitch = 65.0 * 3.14159265358979 / 180.0;
+
 // Body frame (x right, y up, z forward) to raw space, turned by `yaw`.
 // OpenVR: x right, y up, -z forward.
 void BodyToWorld(const float in[3], double yaw, double out[3]) {
@@ -136,7 +157,7 @@ public:
         DriverPose_t pose = {};
         pose.qWorldFromDriverRotation = Identity();
         pose.qDriverFromHeadRotation = Identity();
-        pose.qRotation = YawQuaternion(head.yaw);
+        pose.qRotation = Multiply(YawQuaternion(head.yaw), PitchQuaternion(kGripPitch));
         pose.deviceIsConnected = true;
 
         const double age = std::chrono::duration<double>(now - received_).count();
