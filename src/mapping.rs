@@ -2,13 +2,15 @@
 //!
 //! A [`Binding`] reads one [`Signal`] and turns it into a button (on/off with
 //! hysteresis) or an axis (analog, with range and dead zone) for a [`Target`]
-//! control. Bindings are plain data so they can later be loaded from a
-//! config file and calibrated per person.
+//! control. Bindings are plain data, loaded from profile files (see
+//! `profile.rs`) or [`default_bindings`].
 //!
 //! Safety rule: when a signal is unavailable (joints not visible) for longer
 //! than [`DROPOUT_GRACE`], its buttons are released and its axes return to
 //! neutral, so a game never sees a stuck input. Shorter dropouts (a single
 //! low-confidence frame) hold the last output to avoid flicker.
+
+use serde::Deserialize;
 
 use crate::angles::Side;
 use crate::hand::Hand;
@@ -29,7 +31,6 @@ pub const STEP_LOCK: f32 = 0.8;
 
 /// Controls of a virtual Xbox-style gamepad.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // the full layout is defined; the default mapping uses a subset
 pub enum Target {
     A,
     B,
@@ -54,6 +55,51 @@ pub enum Target {
 }
 
 impl Target {
+    pub const ALL: [Target; 18] = [
+        Self::A,
+        Self::B,
+        Self::X,
+        Self::Y,
+        Self::LeftBumper,
+        Self::RightBumper,
+        Self::Start,
+        Self::Select,
+        Self::DPadUp,
+        Self::DPadDown,
+        Self::DPadLeft,
+        Self::DPadRight,
+        Self::LeftStickX,
+        Self::LeftStickY,
+        Self::RightStickX,
+        Self::RightStickY,
+        Self::LeftTrigger,
+        Self::RightTrigger,
+    ];
+
+    /// Stable name in profile files.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::A => "a",
+            Self::B => "b",
+            Self::X => "x",
+            Self::Y => "y",
+            Self::LeftBumper => "lb",
+            Self::RightBumper => "rb",
+            Self::Start => "start",
+            Self::Select => "back",
+            Self::DPadUp => "dpad_up",
+            Self::DPadDown => "dpad_down",
+            Self::DPadLeft => "dpad_left",
+            Self::DPadRight => "dpad_right",
+            Self::LeftStickX => "left_stick_x",
+            Self::LeftStickY => "left_stick_y",
+            Self::RightStickX => "right_stick_x",
+            Self::RightStickY => "right_stick_y",
+            Self::LeftTrigger => "lt",
+            Self::RightTrigger => "rt",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::A => "A",
@@ -78,7 +124,8 @@ impl Target {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlKind {
     /// Pressed when the signal crosses `on`, released when it crosses back
     /// past `off`. If `on > off` the button triggers on high values, if
@@ -86,7 +133,12 @@ pub enum ControlKind {
     /// the two prevents flicker. With `hold > 0` (seconds) the condition must
     /// stay true that long before the button presses: for deliberate
     /// gestures like Start that must never fire by accident.
-    Button { on: f32, off: f32, hold: f32 },
+    Button {
+        on: f32,
+        off: f32,
+        #[serde(default)]
+        hold: f32,
+    },
     /// Maps signal `from..=to` linearly to the output range (`to < from` is
     /// allowed and inverts the direction). Bipolar axes output -1..1 (center
     /// at the middle of the range), others 0..1. Output magnitudes below
@@ -99,15 +151,39 @@ pub enum ControlKind {
     Axis {
         from: f32,
         to: f32,
+        #[serde(default)]
         bipolar: bool,
+        #[serde(default)]
         deadzone: f32,
+        #[serde(default)]
         recenter: f32,
     },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+impl<'de> Deserialize<'de> for Target {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let key = String::deserialize(d)?;
+        Target::ALL
+            .into_iter()
+            .find(|t| t.key() == key)
+            .ok_or_else(|| {
+                let valid: Vec<&str> = Target::ALL.iter().map(|t| t.key()).collect();
+                serde::de::Error::custom(format!(
+                    "unknown target \"{key}\", valid: {}",
+                    valid.join(", ")
+                ))
+            })
+    }
+}
+
+/// One mapping. In a profile file:
+/// `signal = "arm_raise.right"`, `target = "y"` and either
+/// `button = { on = 60, off = 45, hold = 0.2 }` or
+/// `axis = { from = -0.2, to = 0.2, bipolar = true, deadzone = 0.25, recenter = 0.8 }`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Binding {
     pub signal: Signal,
+    #[serde(flatten)]
     pub kind: ControlKind,
     pub target: Target,
 }

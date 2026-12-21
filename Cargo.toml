@@ -1,6 +1,6 @@
 [package]
 name = "Open-XR-Camera-Controller"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 
 [dependencies]
@@ -9,6 +9,8 @@ eframe = "0.38.1"
 evdev = "0.13.2"
 nokhwa = { version = "0.10.11", features = ["input-native"] }
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-rustls", "api-31"] }
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"
 
 # Optimize dependencies even in debug builds: MJPEG decoding (and later the
 # pose model) is far too slow unoptimized, while our own code stays fast to compile.

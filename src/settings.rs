@@ -7,8 +7,9 @@ use crate::camera::CameraDevice;
 
 const APP_DIR: &str = "open-xr-camera-controller";
 const LAST_CAMERA_FILE: &str = "last-camera";
+const LAST_PROFILE_FILE: &str = "last-profile";
 
-fn config_dir() -> Option<PathBuf> {
+pub fn config_dir() -> Option<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
         None => PathBuf::from(std::env::var_os("HOME")?).join(".config"),
@@ -16,22 +17,40 @@ fn config_dir() -> Option<PathBuf> {
     Some(base.join(APP_DIR))
 }
 
+/// A one-line setting, if saved.
+fn load(file: &str) -> Option<String> {
+    let text = std::fs::read_to_string(config_dir()?.join(file)).ok()?;
+    let value = text.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn save(file: &str, value: &str) {
+    let Some(dir) = config_dir() else { return };
+    let result = std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(dir.join(file), format!("{value}\n")));
+    if let Err(e) = result {
+        eprintln!("Could not save {file} in {}: {e}", dir.display());
+    }
+}
+
 /// Name of the camera that last delivered video, if one was saved.
 pub fn load_last_camera() -> Option<String> {
-    let text = std::fs::read_to_string(config_dir()?.join(LAST_CAMERA_FILE)).ok()?;
-    let name = text.trim();
-    (!name.is_empty()).then(|| name.to_string())
+    load(LAST_CAMERA_FILE)
 }
 
 /// Remembers the camera by name: device numbers change when cameras are
 /// plugged in again, names don't.
 pub fn save_last_camera(name: &str) {
-    let Some(dir) = config_dir() else { return };
-    let result = std::fs::create_dir_all(&dir)
-        .and_then(|()| std::fs::write(dir.join(LAST_CAMERA_FILE), format!("{name}\n")));
-    if let Err(e) = result {
-        eprintln!("Could not save the last camera in {}: {e}", dir.display());
-    }
+    save(LAST_CAMERA_FILE, name);
+}
+
+/// Name of the mapping profile used last, if one was saved.
+pub fn load_last_profile() -> Option<String> {
+    load(LAST_PROFILE_FILE)
+}
+
+pub fn save_last_profile(name: &str) {
+    save(LAST_PROFILE_FILE, name);
 }
 
 /// The order in which cameras are tried at start: the remembered camera

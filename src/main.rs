@@ -6,6 +6,7 @@ mod hand;
 mod mapping;
 mod motion;
 mod pose;
+mod profile;
 mod settings;
 mod signals;
 mod smoothing;
@@ -16,6 +17,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke};
 use hand::{HAND_BONES, Hand};
 use mapping::{Binding, ControlKind, ControlState, default_bindings};
 use pose::{BONES, MIN_SCORE, Pose};
+use profile::ProfileEntry;
 use signals::{Calibration, Signal};
 use smoothing::SmoothingConfig;
 
@@ -62,8 +64,13 @@ struct App {
     /// Send controls to the virtual gamepad. Off at start: body movement
     /// must never reach a game unless the user switched it on.
     gamepad_enabled: bool,
-    /// Active body → controller mapping (sent to the worker on camera start).
+    /// Active body → controller mapping (sent to the worker on camera start
+    /// and on a profile switch).
     bindings: Vec<Binding>,
+    /// Mapping profiles to pick from, and the active one.
+    profiles: Vec<ProfileEntry>,
+    profile: ProfileEntry,
+    profile_error: Option<String>,
     /// Live control states of the frame currently shown, in binding order.
     controls: Vec<ControlState>,
     /// Slowly refreshed copies of `pose` and `controls` for displayed numbers
@@ -144,6 +151,9 @@ impl App {
             calibration: Calibration::default(),
             gamepad_enabled: false,
             bindings: default_bindings(),
+            profiles: profile::list(),
+            profile: ProfileEntry::built_in(),
+            profile_error: None,
             controls: Vec::new(),
             readout_pose: None,
             readout_controls: Vec::new(),
@@ -151,6 +161,15 @@ impl App {
             error: None,
             screenshots: Screenshots::from_env(),
         };
+        // The profile comes first: the camera worker starts with its bindings.
+        let last_profile = settings::load_last_profile();
+        if let Some(entry) = app
+            .profiles
+            .iter()
+            .find(|p| Some(&p.name) == last_profile.as_ref())
+        {
+            app.apply_profile(entry.clone());
+        }
         app.refresh_devices();
         let last = settings::load_last_camera();
         let mut order = settings::startup_order(&app.devices, last.as_deref());
@@ -177,6 +196,78 @@ impl App {
                 self.error = None;
             }
             Err(e) => self.error = Some(format!("Could not list cameras: {e}")),
+        }
+    }
+
+    /// Loads a profile and hands its bindings to the running worker. On an
+    /// error the current mapping stays and the error is shown.
+    fn apply_profile(&mut self, entry: ProfileEntry) {
+        match profile::load(&entry) {
+            Ok(bindings) => {
+                if let Some(w) = &self.worker {
+                    w.shared.lock().unwrap().new_bindings = Some(bindings.clone());
+                }
+                self.bindings = bindings;
+                self.controls.clear();
+                self.readout_controls.clear();
+                settings::save_last_profile(&entry.name);
+                self.profile = entry;
+                self.profile_error = None;
+            }
+            Err(e) => self.profile_error = Some(format!("{e:#}")),
+        }
+    }
+
+    fn profile_toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.label("Profile:");
+        let mut choice = None;
+        egui::ComboBox::from_id_salt("profile")
+            .selected_text(&self.profile.name)
+            .show_ui(ui, |ui| {
+                for p in &self.profiles {
+                    if ui.selectable_label(*p == self.profile, &p.name).clicked() {
+                        choice = Some(p.clone());
+                    }
+                }
+            });
+        if let Some(p) = choice
+            && p != self.profile
+        {
+            self.apply_profile(p);
+        }
+        let folder = profile::profiles_dir()
+            .map(|d| d.display().to_string())
+            .unwrap_or_default();
+        if ui
+            .button("⟳")
+            .on_hover_text(format!(
+                "Reload the profiles from {folder} (after editing a file)"
+            ))
+            .clicked()
+        {
+            self.profiles = profile::list();
+            let current = self
+                .profiles
+                .iter()
+                .find(|p| p.name == self.profile.name)
+                .cloned()
+                .unwrap_or_else(ProfileEntry::built_in);
+            self.apply_profile(current);
+        }
+        if ui
+            .button("Save copy")
+            .on_hover_text(format!(
+                "Save this mapping as a new profile file in {folder} to edit it"
+            ))
+            .clicked()
+        {
+            match profile::save_copy(&self.profile.name, &self.bindings) {
+                Ok(entry) => {
+                    self.profiles = profile::list();
+                    self.apply_profile(entry);
+                }
+                Err(e) => self.profile_error = Some(format!("Could not save the profile: {e:#}")),
+            }
         }
     }
 
@@ -269,7 +360,8 @@ impl eframe::App for App {
         }
 
         egui::Panel::top("toolbar").show(ui, |ui| {
-            ui.horizontal(|ui| {
+            // Wraps instead of cutting off: the gamepad switch must stay visible.
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Camera:");
                 let current = self
                     .selected
@@ -298,6 +390,8 @@ impl eframe::App for App {
                     self.select(d);
                 }
                 ui.separator();
+                self.profile_toolbar(ui);
+                ui.separator();
                 ui.checkbox(&mut self.show_skeleton, "Show skeleton");
                 ui.separator();
                 ui.checkbox(&mut self.gamepad_enabled, "🎮 Gamepad output")
@@ -308,6 +402,9 @@ impl eframe::App for App {
         });
 
         egui::Panel::bottom("status").show(ui, |ui| {
+            if let Some(e) = &self.profile_error {
+                ui.colored_label(Color32::RED, e);
+            }
             if let Some(e) = &self.error {
                 ui.colored_label(egui::Color32::RED, e);
             } else if let Some(w) = &self.worker {
