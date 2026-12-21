@@ -9,8 +9,13 @@
 // body frame (x = person's right, y = up, z = forward). The driver puts the
 // head at the headset's raw pose (the same raw tracking space our poses are
 // in) and turns the body frame to the "facing" direction: the headset's yaw
-// saved when the app asks to calibrate ("Face camera"), or the headset's
+// saved when the app asks to calibrate ("Calibrate"), or the headset's
 // current yaw until then. Without a headset the head is fixed at 1.6 m.
+//
+// Fingers: the app sends a curl (0 straight .. 1 fist) per finger; Valve's
+// hand simulation sample (third_party/openvr_samples) turns that into the
+// 31-bone SteamVR hand skeleton (/input/skeleton/left|right), which SteamVR
+// and games that support skeletal input draw as a hand.
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -22,6 +27,7 @@
 #include <cstring>
 #include <string>
 
+#include "hand_simulation.h"
 #include "openvr_driver.h"
 
 using namespace vr;
@@ -31,7 +37,7 @@ namespace {
 // Must match src/vr.rs.
 constexpr uint16_t kPort = 41700;
 constexpr char kMagic[4] = {'O', 'X', 'R', 'C'};
-constexpr uint8_t kVersion = 1;
+constexpr uint8_t kVersion = 2;
 constexpr uint8_t kFlagCalibrateFacing = 1;
 // A hand counts as lost when no packet came for this long.
 constexpr double kStaleSeconds = 0.5;
@@ -42,10 +48,12 @@ constexpr double kNoHmdHeadHeight = 1.6;
 
 #pragma pack(push, 1)
 struct WireHand {
-    uint8_t valid;
-    uint8_t pad[3];
-    float pos[3];  // meters, body frame, relative to the head
-    float vel[3];  // meters/second, body frame
+    uint8_t valid;          // position valid
+    uint8_t fingers_valid;  // curls valid (the hand model found the hand)
+    uint8_t pad[2];
+    float pos[3];    // meters, body frame, relative to the head
+    float vel[3];    // meters/second, body frame
+    float curl[5];   // thumb, index, middle, ring, little: 0 straight .. 1 fist
 };
 struct Packet {
     char magic[4];
@@ -56,7 +64,7 @@ struct Packet {
     WireHand hands[2];  // left, right
 };
 #pragma pack(pop)
-static_assert(sizeof(Packet) == 12 + 2 * 28, "wire format");
+static_assert(sizeof(Packet) == 12 + 2 * 48, "wire format");
 
 using Clock = std::chrono::steady_clock;
 
@@ -124,15 +132,37 @@ public:
         VRProperties()->SetStringProperty(props, Prop_ModelNumber_String, "OXR Camera Hand");
         VRProperties()->SetStringProperty(props, Prop_SerialNumber_String, Serial());
         VRProperties()->SetInt32Property(props, Prop_ControllerRoleHint_Int32, role_);
-        VRProperties()->SetStringProperty(props, Prop_ControllerType_String,
-                                          "oxr_camera_controller");
+        // Present as Valve Index controllers ("knuckles", Valve's input
+        // profile): apps only bind input (and the hand skeleton) for
+        // controller types they know, and Index support is widespread. Real
+        // Index controllers shouldn't be on at the same time.
+        VRProperties()->SetStringProperty(props, Prop_ControllerType_String, "knuckles");
         VRProperties()->SetStringProperty(props, Prop_InputProfilePath_String,
-                                          "{oxr_camera}/input/oxr_camera_controller_profile.json");
+                                          "{indexcontroller}/input/index_controller_profile.json");
         // Borrow the Index controller model from SteamVR so it is easy to spot.
         VRProperties()->SetStringProperty(
             props, Prop_RenderModelName_String,
             IsLeft() ? "{indexcontroller}valve_controller_knu_1_0_left"
                      : "{indexcontroller}valve_controller_knu_1_0_right");
+        // Hand skeleton, positioned relative to the controller model like a
+        // hand holding an Index controller. Partial: fingers are estimated.
+        const EVRInputError err = VRDriverInput()->CreateSkeletonComponent(
+            props, IsLeft() ? "/input/skeleton/left" : "/input/skeleton/right",
+            IsLeft() ? "/skeleton/hand/left" : "/skeleton/hand/right", "/pose/raw",
+            VRSkeletalTracking_Partial, nullptr, 0, &skeleton_);
+        if (err != VRInputError_None) {
+            Log("could not create the hand skeleton: error " + std::to_string(err));
+            skeleton_ = k_ulInvalidInputComponentHandle;
+        }
+        // Finger curls as the Index's per-finger values (thumb has none).
+        const char *const finger_paths[4] = {"/input/finger/index", "/input/finger/middle",
+                                             "/input/finger/ring", "/input/finger/pinky"};
+        for (int i = 0; i < 4; ++i) {
+            VRDriverInput()->CreateScalarComponent(props, finger_paths[i], &fingers_[i],
+                                                   VRScalarType_Absolute,
+                                                   VRScalarUnits_NormalizedOneSided);
+        }
+        UpdateSkeleton();  // SteamVR wants skeleton data right away
         Log(std::string("activated ") + Serial());
         return VRInitError_None;
     }
@@ -150,6 +180,8 @@ public:
         hand_ = hand;
         received_ = when;
         has_data_ = true;
+        // Without fingers (hand not found) keep the last curls.
+        if (hand.fingers_valid) std::memcpy(curls_, hand.curl, sizeof curls_);
     }
 
     void RunFrame(const Head &head, Clock::time_point now) {
@@ -182,10 +214,29 @@ public:
         }
         pose_ = pose;
         VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, pose, sizeof(DriverPose_t));
+        UpdateSkeleton();
     }
 
 private:
     bool IsLeft() const { return role_ == TrackedControllerRole_LeftHand; }
+
+    void UpdateSkeleton() {
+        if (skeleton_ == k_ulInvalidInputComponentHandle) return;
+        const MyFingerCurls curls = {curls_[0], curls_[1], curls_[2], curls_[3], curls_[4]};
+        const MyFingerSplays splays = {0.f, 0.f, 0.f, 0.f, 0.f};
+        hand_sim_.ComputeSkeletonTransforms(role_, curls, splays, bones_);
+        // The same pose with and without a controller in the hand: ours is
+        // an empty hand either way.
+        for (EVRSkeletalMotionRange range :
+             {VRSkeletalMotionRange_WithController, VRSkeletalMotionRange_WithoutController}) {
+            VRDriverInput()->UpdateSkeletonComponent(skeleton_, range, bones_, eBone_Count);
+        }
+        for (int i = 0; i < 4; ++i) {
+            if (fingers_[i] != k_ulInvalidInputComponentHandle) {
+                VRDriverInput()->UpdateScalarComponent(fingers_[i], curls_[i + 1], 0.0);
+            }
+        }
+    }
 
     ETrackedControllerRole role_;
     uint32_t object_id_ = k_unTrackedDeviceIndexInvalid;
@@ -193,13 +244,20 @@ private:
     bool has_data_ = false;
     Clock::time_point received_;
     DriverPose_t pose_ = {};
+    VRInputComponentHandle_t skeleton_ = k_ulInvalidInputComponentHandle;
+    VRInputComponentHandle_t fingers_[4] = {
+        k_ulInvalidInputComponentHandle, k_ulInvalidInputComponentHandle,
+        k_ulInvalidInputComponentHandle, k_ulInvalidInputComponentHandle};
+    float curls_[5] = {};
+    MyHandSimulation hand_sim_;
+    VRBoneTransform_t bones_[eBone_Count] = {};
 };
 
 class Provider : public IServerTrackedDeviceProvider {
 public:
     EVRInitError Init(IVRDriverContext *context) override {
         VR_INIT_SERVER_DRIVER_CONTEXT(context);
-        Log("driver loaded (step 5b: hand positions over UDP)");
+        Log("driver loaded (step 5d: hand positions and finger curls over UDP)");
         OpenSocket();
         for (Controller *c : {&left_, &right_}) {
             if (!VRServerDriverHost()->TrackedDeviceAdded(c->Serial(),

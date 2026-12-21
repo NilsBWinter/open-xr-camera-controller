@@ -412,11 +412,17 @@ fn capture_loop(
             } else {
                 1.75
             };
-            let hands = pose.as_ref().map_or([None; 2], |p| {
+            let positions = pose.as_ref().map_or([None; 2], |p| {
                 placer.place(p, body_height, s.vr_width_scale)
             });
-            s.vr_hands = hands;
-            if let Err(e) = v.send(hands, save_facing, dt) {
+            s.vr_hands = positions;
+            let curls = std::array::from_fn(|i| {
+                hands
+                    .iter()
+                    .find(|h| h.side as usize == i && h.found())
+                    .map(Hand::finger_curls)
+            });
+            if let Err(e) = v.send(positions, curls, save_facing, dt) {
                 s.vr_status = Some(format!("VR error: {e:#}"));
                 vr = None;
             }

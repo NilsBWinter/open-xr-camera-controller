@@ -30,7 +30,7 @@ use crate::signals::body_unit;
 /// Must match `vr-driver/src/driver.cpp`.
 pub const PORT: u16 = 41700;
 const MAGIC: &[u8; 4] = b"OXRC";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const FLAG_CALIBRATE_FACING: u8 = 1;
 
 /// Torso length (shoulder center to hip center) per body height. Average
@@ -78,6 +78,11 @@ const VELOCITY_SMOOTHING: f32 = 0.5;
 
 /// Both hands relative to the head, meters, body frame; index `Side as usize`.
 pub type HandPositions = [Option<[f32; 3]>; 2];
+/// Finger curl per hand (thumb, index, middle, ring, little; 0 straight ..
+/// 1 fist) when the hand model found the hand; index `Side as usize`.
+pub type FingerCurls = [Option<[f32; 5]>; 2];
+/// Smoothing of the finger curls (0..1, share of the newest value).
+const CURL_SMOOTHING: f32 = 0.5;
 
 /// Turns poses into hand positions; measures the arm lengths in a T-pose
 /// calibration. Keep one per person.
@@ -360,6 +365,8 @@ pub struct VrSender {
     seq: u32,
     last: HandPositions,
     velocity: [[f32; 3]; 2],
+    /// Smoothed finger curls; None until a hand was seen.
+    curls: FingerCurls,
 }
 
 impl VrSender {
@@ -373,13 +380,31 @@ impl VrSender {
             seq: 0,
             last: [None; 2],
             velocity: [[0.0; 3]; 2],
+            curls: [None; 2],
         })
     }
 
-    /// Sends the current hands. `calibrate` asks the driver to save the
+    /// Sends the current hands and finger curls (a missing hand keeps its
+    /// last curls in the driver). `calibrate` asks the driver to save the
     /// headset's current direction as "facing the camera". `dt` is the time
     /// since the previous call, for the velocity.
-    pub fn send(&mut self, hands: HandPositions, calibrate: bool, dt: f32) -> Result<()> {
+    pub fn send(
+        &mut self,
+        hands: HandPositions,
+        curls: FingerCurls,
+        calibrate: bool,
+        dt: f32,
+    ) -> Result<()> {
+        let mut fresh = [false; 2];
+        for i in 0..2 {
+            if let Some(new) = curls[i] {
+                fresh[i] = true;
+                let smoothed = self.curls[i].get_or_insert(new);
+                for k in 0..5 {
+                    smoothed[k] += (new[k] - smoothed[k]) * CURL_SMOOTHING;
+                }
+            }
+        }
         for i in 0..2 {
             self.velocity[i] = match (hands[i], self.last[i]) {
                 (Some(now), Some(before)) if dt > 0.0 => {
@@ -396,7 +421,8 @@ impl VrSender {
         self.last = hands;
         self.seq = self.seq.wrapping_add(1);
         let flags = if calibrate { FLAG_CALIBRATE_FACING } else { 0 };
-        let packet = encode(self.seq, flags, &hands, &self.velocity);
+        let fingers = std::array::from_fn(|i| self.curls[i].filter(|_| fresh[i]));
+        let packet = encode(self.seq, flags, &hands, &self.velocity, &fingers);
         // Nobody listening (SteamVR closed) is fine for UDP on localhost,
         // except that Linux may report the refusal on the next send.
         match self.socket.send(&packet) {
@@ -408,24 +434,34 @@ impl VrSender {
 }
 
 /// The wire format: little-endian, packed (see `Packet` in driver.cpp).
-fn encode(seq: u32, flags: u8, hands: &HandPositions, velocity: &[[f32; 3]; 2]) -> Vec<u8> {
+fn encode(
+    seq: u32,
+    flags: u8,
+    hands: &HandPositions,
+    velocity: &[[f32; 3]; 2],
+    curls: &FingerCurls,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(PACKET_SIZE);
     out.extend_from_slice(MAGIC);
     out.push(VERSION);
     out.push(flags);
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&seq.to_le_bytes());
-    for (hand, vel) in hands.iter().zip(velocity) {
+    for ((hand, vel), curl) in hands.iter().zip(velocity).zip(curls) {
         out.push(hand.is_some() as u8);
-        out.extend_from_slice(&[0; 3]);
-        for v in hand.unwrap_or_default().iter().chain(vel) {
+        out.push(curl.is_some() as u8);
+        out.extend_from_slice(&[0; 2]);
+        let values = hand.unwrap_or_default();
+        let curl = curl.unwrap_or_default();
+        for v in values.iter().chain(vel).chain(&curl) {
             out.extend_from_slice(&v.to_le_bytes());
         }
     }
     out
 }
 
-const PACKET_SIZE: usize = 12 + 2 * 28;
+/// Header 12 bytes; per hand: 4 flag bytes, position, velocity, 5 curls.
+const PACKET_SIZE: usize = 12 + 2 * 48;
 
 #[cfg(test)]
 mod tests {
@@ -439,16 +475,20 @@ mod tests {
             1,
             &[None, Some([1.0, 2.0, 3.0])],
             &[[0.0; 3], [4.0, 5.0, 6.0]],
+            &[None, Some([0.1, 0.2, 0.3, 0.4, 0.5])],
         );
         assert_eq!(p.len(), PACKET_SIZE);
         assert_eq!(&p[..4], b"OXRC");
         assert_eq!((p[4], p[5]), (VERSION, 1));
         assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 7);
-        assert_eq!(p[12], 0, "left missing");
-        assert_eq!(p[40], 1, "right valid");
+        assert_eq!((p[12], p[13]), (0, 0), "left missing");
+        let right = 12 + 48;
+        assert_eq!((p[right], p[right + 1]), (1, 1), "right valid");
         let f = |at: usize| f32::from_le_bytes(p[at..at + 4].try_into().unwrap());
-        assert_eq!([f(44), f(48), f(52)], [1.0, 2.0, 3.0]);
-        assert_eq!([f(56), f(60), f(64)], [4.0, 5.0, 6.0]);
+        let floats = |from: usize, n: usize| (0..n).map(|k| f(from + 4 * k)).collect::<Vec<_>>();
+        assert_eq!(floats(right + 4, 3), [1.0, 2.0, 3.0]);
+        assert_eq!(floats(right + 16, 3), [4.0, 5.0, 6.0]);
+        assert_eq!(floats(right + 28, 5), [0.1, 0.2, 0.3, 0.4, 0.5]);
     }
 
     /// A placer that already knows the test pose's arm lengths
@@ -632,9 +672,24 @@ mod tests {
     #[test]
     fn velocity_starts_at_zero_and_follows_movement() {
         let mut s = VrSender::new().unwrap();
-        s.send([Some([0.0; 3]), None], false, 0.033).unwrap();
+        s.send([Some([0.0; 3]), None], [None; 2], false, 0.033)
+            .unwrap();
         assert_eq!(s.velocity[0], [0.0; 3]);
-        s.send([Some([0.1, 0.0, 0.0]), None], false, 0.1).unwrap();
+        s.send([Some([0.1, 0.0, 0.0]), None], [None; 2], false, 0.1)
+            .unwrap();
         assert!((s.velocity[0][0] - 0.5).abs() < 1e-4, "{:?}", s.velocity[0]);
+    }
+
+    #[test]
+    fn curls_are_smoothed_and_kept_when_the_hand_is_lost() {
+        let mut s = VrSender::new().unwrap();
+        s.send([None; 2], [Some([0.0; 5]), None], false, 0.033)
+            .unwrap();
+        s.send([None; 2], [Some([1.0; 5]), None], false, 0.033)
+            .unwrap();
+        assert_eq!(s.curls[0], Some([CURL_SMOOTHING; 5]));
+        s.send([None; 2], [None; 2], false, 0.033).unwrap();
+        assert_eq!(s.curls[0], Some([CURL_SMOOTHING; 5]), "kept");
+        assert_eq!(s.curls[1], None);
     }
 }
