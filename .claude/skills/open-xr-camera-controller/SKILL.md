@@ -80,7 +80,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 | 5 | Output: VR controllers (Valve Index style) via a SteamVR/OpenVR driver fed by the app over local IPC. Needs 3D hand position + orientation, hand open/closed (2b) for grip/trigger | planned |
 | 6 | Tracking-data API for other apps (e.g. OSC/UDP or WebSocket) | idea |
 | 7a | Mapping profiles: TOML files per game, picker + ⟳ reload + "Save copy" in the toolbar, last profile remembered, live switch without reconnecting the gamepad | done: v0.13.0 (`feature/mapping-profiles`), user-tested 2026-12-21 |
-| 7b | Mapping editor in the UI (edit bindings, thresholds, targets without touching the file) | planned |
+| 7b | Mapping editor in the UI + preset management (user request): "✏ Edit" in the Controls panel (target ← signal, Button/Axis, numbers, 🗑, ↺ back to original, + Add, live apply), 💾 Save / Save as new preset… / ↶ Revert; locked "🔒 Default (original)"; ⋯ menu New/Rename/Delete | done: v0.14.0 (`feature/mapping-editor`), user-tested 2026-12-21 |
 | 8 | **Placement guide / setup calibration:** help the person stand where tracking works well. Ideas: check that the needed joints are visible with a margin to the frame edges, body height in a good range (not too close/far), roughly centered; show live guidance on the video ("step back", "move left", target outline, green when good); optionally a short setup wizard that also sets the center (`Calibration`) and later per-person ranges | planned (user idea 2026-12-20) |
 
 ## Architecture
@@ -92,6 +92,16 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   **newest** frame in `Arc<Mutex<Shared>>` (older ones are dropped, never queued), then calls a
   callback (`ctx.request_repaint()`). Dropping the worker stops and joins the thread,
   which releases the device. Switching cameras = drop the old worker, start a new one.
+- **Terminology:** the UI says **"Preset"** (user's word); code and files say profile (`profile.rs`, `ProfileEntry`,
+  `profiles/` folder). The built-in one is shown as "🔒 Default (original)" (`preset_label`) and is never written:
+  saving edits of it goes through "Save as new preset…" (name dialog).
+- **Mapping editor** (`App::mapping_editor`, `editing`/`unsaved` flags): every change sets `Shared.new_bindings`;
+  the capture loop calls `Mapper::set_bindings`, which keeps the floor, locks and (if every binding keeps its signal)
+  per-binding state, so dragging a threshold doesn't restart holds; it returns whether the signal-log columns
+  changed. While `unsaved`, the preset picker is locked (no silent loss). Number speed by unit: degrees 0.5/whole,
+  others 0.01/2 decimals. `switch_kind` converts Button ↔ Axis over the same range. ↺ uses
+  `profile::original_kind` (default binding with the same signal and target). Preset dialogs: `PresetDialog`
+  shown in an `egui::Modal` (`Id::unique`; `Id::new` is deprecated in egui 0.38).
 - `src/profile.rs`: mapping profiles. Built-in "Default" (`default_bindings()`, `path: None`) + `*.toml` in
   `<config>/profiles/`, listed by file stem. Format: `[[binding]]` with `signal = "<key>"`, `target = "<key>"` and
   `button = { on, off, hold }` or `axis = { from, to, bipolar, deadzone, recenter }` (defaults 0/false), optional
@@ -100,7 +110,9 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   `Target::ALL`). Signal/Target deserialize by key with an error listing valid names; `ControlKind` derives serde
   (`#[serde(flatten)]` in `Binding`, integers accepted). Files are written by `to_toml()` (hand-formatted inline
   tables, `{f32}` prints 0.2 not 0.20000000298; header comment explains the format and lists all keys);
-  `save_copy()` writes `<name>-copy[-n].toml`. Profile switch: `App::apply_profile` → `Shared.new_bindings` →
+  `create`/`rename`/`delete` (refuse the built-in) with `validate_name` (non-empty, ≤ 60 chars, no
+  `/ \ : * ? " < > |`, no leading dot, unique ignoring case, "Default" always taken); file = `<name>.toml`, spaces
+  allowed. `save()` overwrites a preset file and keeps its `description` (hand-written comments are lost). Profile switch: `App::apply_profile` → `Shared.new_bindings` →
   capture loop builds a new `Mapper` on the next frame (camera and virtual gamepad stay open; the signal log writes a
   new header row). A load error keeps the current mapping and shows red in the status bar.
 - `src/settings.rs`: settings kept across restarts as plain files in `$XDG_CONFIG_HOME/open-xr-camera-controller/`
@@ -269,6 +281,9 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - **VR hardware available:** Valve Index (older cabled model) with Lighthouse base stations, headset
   and real Index controllers; SteamVR installed (Index needs to be connected first). SteamVR can also run
   without a headset (null driver). The real controllers are the reference for comparing our emulated ones.
+- **Screenshot a UI state that needs a click:** temporarily build with the state's default flipped (e.g.
+  `editing: true`), run with `OXR_SCREENSHOT_DIR` and `XDG_CONFIG_HOME=<scratch>` (keeps the user's settings
+  untouched), then flip it back before committing.
 - **The Bash tool's shell switched to zsh (2026-12-21) and `cargo` is not on its PATH:** prefix commands with
   `export PATH="$HOME/.cargo/bin:$PATH";`.
 - `v4l2-ctl` is not installed; probe formats with nokhwa's `compatible_camera_formats()` instead.
@@ -404,6 +419,8 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - 2026-12-20: Jump → A (standard jump button), right arm raise moved to Y. User wanted jump + step pulses.
 - 2026-12-20: Squat via shoulder height above the remembered floor; jump via shoulder rise gated by feet; jump
   lock (user idea) and step lock. All thresholds from logged user data (`OXR_SIGNAL_LOG`).
+- 2026-12-21: v0.14.0: Mapping editor with live apply (state kept while tuning) + presets: locked original,
+  named custom presets with rename/delete, per-binding reset to original (all user-chosen).
 - 2026-12-21: v0.13.0: Mapping profiles (7a) as hand-edited TOML with readable keys (not serde's default enum
   format); editor (7b) later. Toolbar wraps so the gamepad switch is never cut off.
 - 2026-12-21: v0.12.0: 2c hanging-arm hands: tighter pose crop (0.9 forearm) + refinement, chosen from an offline

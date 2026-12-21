@@ -385,6 +385,34 @@ impl Mapper {
         }
     }
 
+    /// Replaces the mapping while running (profile switch, editor). The
+    /// learned floor and the locks stay. Per-binding state (held buttons,
+    /// hold timers, recentering) stays when every binding keeps its signal,
+    /// so dragging a threshold doesn't restart a hold. Returns whether the
+    /// list of signals or targets changed (the signal log's columns).
+    pub fn set_bindings(&mut self, bindings: Vec<Binding>) -> bool {
+        let same_signals = bindings.len() == self.bindings.len()
+            && bindings
+                .iter()
+                .zip(&self.bindings)
+                .all(|(a, b)| a.signal == b.signal);
+        let same_columns = same_signals
+            && bindings
+                .iter()
+                .zip(&self.bindings)
+                .all(|(a, b)| a.target == b.target);
+        if !same_signals {
+            let n = bindings.len();
+            self.states = vec![ControlState::default(); n];
+            self.missing_for = vec![0.0; n];
+            self.neutral = vec![None; n];
+            self.active_for = vec![None; n];
+            self.muted = vec![false; n];
+        }
+        self.bindings = bindings;
+        !same_columns
+    }
+
     /// The floor/jump tracker, for debug logging.
     pub fn floor(&self) -> &FloorTracker {
         &self.floor
@@ -688,6 +716,43 @@ mod tests {
                 [true, false, false],
             ]
         );
+    }
+
+    #[test]
+    fn changing_a_threshold_keeps_the_hold_running() {
+        let binding = |hold: f32| Binding {
+            signal: Signal::HandHeight(Side::Right),
+            kind: ControlKind::Button {
+                on: 0.5,
+                off: 0.3,
+                hold,
+            },
+            target: Target::Start,
+        };
+        let mut m = Mapper::new(vec![binding(1.0)]);
+        let step = |m: &mut Mapper| {
+            m.update(
+                Some(&with_hand_height(0.6)),
+                &[],
+                DT,
+                Calibration::default(),
+            )[0]
+            .output
+        };
+        for _ in 0..15 {
+            step(&mut m); // held 0.5 s
+        }
+        assert!(!m.set_bindings(vec![binding(0.6)]), "same columns");
+        let mut out = 0.0;
+        for _ in 0..4 {
+            out = step(&mut m);
+        }
+        assert_eq!(out, 1.0, "0.63 s held in total, past the new 0.6 s hold");
+        // A different signal starts fresh.
+        let mut other = binding(0.0);
+        other.signal = Signal::HandHeight(Side::Left);
+        assert!(m.set_bindings(vec![other]));
+        assert!(m.active_for[0].is_none());
     }
 
     #[test]

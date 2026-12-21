@@ -303,10 +303,11 @@ fn capture_loop(
             .map(|p| smoother.smooth(p, dt, height as f32, s.smoothing));
         let calibration = s.calibration;
         if let Some(bindings) = s.new_bindings.take() {
-            // Fresh state: held buttons of the old mapping are released on
-            // the next gamepad update, as the new controls don't include them.
-            mapper = Mapper::new(bindings);
-            if let Some(log) = &mut signal_log {
+            // Buttons the new mapping no longer drives are released on the
+            // next gamepad update, as the new controls don't include them.
+            if mapper.set_bindings(bindings)
+                && let Some(log) = &mut signal_log
+            {
                 log.restart_header();
             }
         }

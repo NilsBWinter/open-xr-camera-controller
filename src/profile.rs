@@ -60,9 +60,8 @@ pub fn list() -> Vec<ProfileEntry> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProfileFile {
-    /// Free text for the reader of the file.
+    /// Free text for the reader of the file, kept when the app saves.
     #[serde(default)]
-    #[allow(dead_code)]
     description: Option<String>,
     #[serde(rename = "binding", default)]
     bindings: Vec<Binding>,
@@ -84,7 +83,7 @@ pub fn load(entry: &ProfileEntry) -> Result<Vec<Binding>> {
 }
 
 /// A profile file for `bindings`, with a header explaining the format.
-pub fn to_toml(bindings: &[Binding]) -> String {
+pub fn to_toml(bindings: &[Binding], description: &str) -> String {
     let signals: Vec<String> = Signal::all().iter().map(|s| s.key()).collect();
     let targets: Vec<&str> = Target::ALL.iter().map(|t| t.key()).collect();
     let mut out = String::from(
@@ -103,7 +102,10 @@ pub fn to_toml(bindings: &[Binding]) -> String {
     );
     out += &wrapped_list("# Signals: ", &signals);
     out += &wrapped_list("# Targets: ", &targets);
-    out += "\ndescription = \"\"\n";
+    out += &format!(
+        "\ndescription = {}\n",
+        toml::Value::String(description.to_string())
+    );
     for b in bindings {
         out += &format!(
             "\n[[binding]]\nsignal = \"{}\"\ntarget = \"{}\"\n",
@@ -146,39 +148,90 @@ fn wrapped_list(prefix: &str, items: &[impl AsRef<str>]) -> String {
     out + &line + "\n"
 }
 
-/// Saves `bindings` as a new profile file named after `name` (with a number
-/// added if taken) and returns it, as a starting point for editing.
-pub fn save_copy(name: &str, bindings: &[Binding]) -> Result<ProfileEntry> {
+/// Checks a name for a new or renamed preset: usable as a file name, not
+/// the built-in one, and not taken (ignoring case, so "racing" and "Racing"
+/// can't both exist). `own` is the preset being renamed, if any.
+pub fn validate_name(name: &str, own: Option<&ProfileEntry>) -> Result<String> {
+    let name = name.trim();
+    ensure!(!name.is_empty(), "Enter a name");
+    ensure!(
+        name.chars().count() <= 60,
+        "The name is too long (max. 60 characters)"
+    );
+    ensure!(
+        !name.starts_with('.') && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']),
+        "The name can't contain / \\ : * ? \" < > | or start with a dot"
+    );
+    let taken = list().into_iter().any(|p| {
+        p.name.to_lowercase() == name.to_lowercase()
+            && (p.path.is_none() || own.is_none_or(|o| o.path != p.path))
+    });
+    ensure!(!taken, "A preset named \"{name}\" already exists");
+    Ok(name.to_string())
+}
+
+/// Saves `bindings` as a new preset file and returns it.
+pub fn create(name: &str, bindings: &[Binding]) -> Result<ProfileEntry> {
+    let name = validate_name(name, None)?;
     let dir = profiles_dir().context("no config folder (HOME not set)")?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let base: String = name
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == '-' || c == '_' {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let (name, path) = (1..)
-        .map(|n| {
-            let name = if n == 1 {
-                format!("{base}-copy")
-            } else {
-                format!("{base}-copy-{n}")
-            };
-            let path = dir.join(format!("{name}.toml"));
-            (name, path)
-        })
-        .find(|(_, path)| !path.exists())
-        .expect("an unused name");
-    std::fs::write(&path, to_toml(bindings))
+    let path = dir.join(format!("{name}.toml"));
+    std::fs::write(&path, to_toml(bindings, ""))
         .with_context(|| format!("writing {}", path.display()))?;
     Ok(ProfileEntry {
         name,
         path: Some(path),
     })
+}
+
+/// Renames a preset file; the built-in one can't be renamed.
+pub fn rename(entry: &ProfileEntry, new_name: &str) -> Result<ProfileEntry> {
+    let path = entry
+        .path
+        .as_ref()
+        .context("the original preset can't be renamed")?;
+    let name = validate_name(new_name, Some(entry))?;
+    let new_path = path.with_file_name(format!("{name}.toml"));
+    std::fs::rename(path, &new_path).with_context(|| format!("renaming {}", path.display()))?;
+    Ok(ProfileEntry {
+        name,
+        path: Some(new_path),
+    })
+}
+
+/// Deletes a preset file; the built-in one can't be deleted.
+pub fn delete(entry: &ProfileEntry) -> Result<()> {
+    let path = entry
+        .path
+        .as_ref()
+        .context("the original preset can't be deleted")?;
+    std::fs::remove_file(path).with_context(|| format!("deleting {}", path.display()))
+}
+
+/// The original values for a binding: the built-in binding with the same
+/// signal and target, if there is one.
+pub fn original_kind(binding: &Binding) -> Option<ControlKind> {
+    default_bindings()
+        .into_iter()
+        .find(|b| b.signal == binding.signal && b.target == binding.target)
+        .map(|b| b.kind)
+}
+
+/// Writes `bindings` into the profile's file (the built-in default can't be
+/// overwritten: use [`create`]). The file's `description` is kept;
+/// comments written by hand are not.
+pub fn save(entry: &ProfileEntry, bindings: &[Binding]) -> Result<()> {
+    let path = entry
+        .path
+        .as_ref()
+        .context("the built-in profile is read-only")?;
+    let description = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| toml::from_str::<ProfileFile>(&text).ok())
+        .and_then(|f| f.description)
+        .unwrap_or_default();
+    std::fs::write(path, to_toml(bindings, &description))
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 #[cfg(test)]
@@ -187,8 +240,10 @@ mod tests {
 
     #[test]
     fn default_profile_survives_a_round_trip_through_toml() {
-        let text = to_toml(&default_bindings());
+        let text = to_toml(&default_bindings(), "Say \"hi\"\nsecond line");
         assert_eq!(parse(&text).unwrap(), default_bindings());
+        let file: ProfileFile = toml::from_str(&text).unwrap();
+        assert_eq!(file.description.unwrap(), "Say \"hi\"\nsecond line");
     }
 
     #[test]
@@ -235,6 +290,35 @@ mod tests {
                 recenter: 0.0
             }
         );
+    }
+
+    #[test]
+    fn preset_names_must_be_usable_and_free() {
+        assert!(validate_name("  ", None).is_err());
+        assert!(validate_name("a/b", None).is_err());
+        assert!(validate_name(".hidden", None).is_err());
+        assert!(
+            validate_name("default", None).is_err(),
+            "the built-in name is taken"
+        );
+        assert_eq!(validate_name(" Racing game ", None).unwrap(), "Racing game");
+        // Renaming the built-in to its own name is still refused (no file).
+        let built_in = ProfileEntry::built_in();
+        assert!(validate_name("Default", Some(&built_in)).is_err());
+    }
+
+    #[test]
+    fn original_values_are_found_by_signal_and_target() {
+        let mut b = default_bindings()[0].clone();
+        let original = b.kind;
+        b.kind = ControlKind::Button {
+            on: 1.0,
+            off: 0.0,
+            hold: 0.0,
+        };
+        assert_eq!(original_kind(&b), Some(original));
+        b.target = Target::DPadUp;
+        assert_eq!(original_kind(&b), None);
     }
 
     #[test]

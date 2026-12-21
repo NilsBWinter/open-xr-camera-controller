@@ -15,7 +15,7 @@ use angles::{AngleKind, Side};
 use camera::{CameraDevice, CameraWorker, list_cameras};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke};
 use hand::{HAND_BONES, Hand};
-use mapping::{Binding, ControlKind, ControlState, default_bindings};
+use mapping::{Binding, ControlKind, ControlState, Target, default_bindings};
 use pose::{BONES, MIN_SCORE, Pose};
 use profile::ProfileEntry;
 use signals::{Calibration, Signal};
@@ -71,6 +71,12 @@ struct App {
     profiles: Vec<ProfileEntry>,
     profile: ProfileEntry,
     profile_error: Option<String>,
+    /// The Controls panel shows the mapping editor.
+    editing: bool,
+    /// The mapping was edited and not saved yet.
+    unsaved: bool,
+    /// Open dialog for creating, renaming or deleting a preset.
+    preset_dialog: Option<PresetDialog>,
     /// Live control states of the frame currently shown, in binding order.
     controls: Vec<ControlState>,
     /// Slowly refreshed copies of `pose` and `controls` for displayed numbers
@@ -154,6 +160,9 @@ impl App {
             profiles: profile::list(),
             profile: ProfileEntry::built_in(),
             profile_error: None,
+            editing: false,
+            unsaved: false,
+            preset_dialog: None,
             controls: Vec::new(),
             readout_pose: None,
             readout_controls: Vec::new(),
@@ -213,19 +222,31 @@ impl App {
                 settings::save_last_profile(&entry.name);
                 self.profile = entry;
                 self.profile_error = None;
+                self.unsaved = false;
             }
             Err(e) => self.profile_error = Some(format!("{e:#}")),
         }
     }
 
     fn profile_toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.label("Profile:");
+        ui.label("Preset:");
+        if self.unsaved {
+            // Switching would silently drop the edits.
+            ui.add_enabled_ui(false, |ui| {
+                ui.label(egui::RichText::new(preset_label(&self.profile)).strong())
+                    .on_disabled_hover_text("Save or revert the edited mapping first");
+            });
+            return;
+        }
         let mut choice = None;
         egui::ComboBox::from_id_salt("profile")
-            .selected_text(&self.profile.name)
+            .selected_text(preset_label(&self.profile))
             .show_ui(ui, |ui| {
                 for p in &self.profiles {
-                    if ui.selectable_label(*p == self.profile, &p.name).clicked() {
+                    if ui
+                        .selectable_label(*p == self.profile, preset_label(p))
+                        .clicked()
+                    {
                         choice = Some(p.clone());
                     }
                 }
@@ -241,7 +262,7 @@ impl App {
         if ui
             .button("⟳")
             .on_hover_text(format!(
-                "Reload the profiles from {folder} (after editing a file)"
+                "Reload the presets from {folder} (after editing a file)"
             ))
             .clicked()
         {
@@ -254,20 +275,131 @@ impl App {
                 .unwrap_or_else(ProfileEntry::built_in);
             self.apply_profile(current);
         }
-        if ui
-            .button("Save copy")
-            .on_hover_text(format!(
-                "Save this mapping as a new profile file in {folder} to edit it"
-            ))
-            .clicked()
-        {
-            match profile::save_copy(&self.profile.name, &self.bindings) {
-                Ok(entry) => {
-                    self.profiles = profile::list();
-                    self.apply_profile(entry);
-                }
-                Err(e) => self.profile_error = Some(format!("Could not save the profile: {e:#}")),
+        let custom = self.profile.path.is_some();
+        ui.menu_button("⋯", |ui| {
+            if ui.button("New preset…").clicked() {
+                self.preset_dialog = Some(PresetDialog::new());
             }
+            let rename = ui.add_enabled(custom, egui::Button::new("Rename…"));
+            if rename
+                .on_disabled_hover_text("The original preset can't be renamed")
+                .clicked()
+            {
+                self.preset_dialog = Some(PresetDialog::rename(&self.profile.name));
+            }
+            let delete = ui.add_enabled(custom, egui::Button::new("Delete…"));
+            if delete
+                .on_disabled_hover_text("The original preset can't be deleted")
+                .clicked()
+            {
+                self.preset_dialog = Some(PresetDialog::Delete);
+            }
+        })
+        .response
+        .on_hover_text(format!("New, rename, delete presets (files in {folder})"));
+    }
+
+    /// The open preset dialog, if any, as a modal window.
+    fn preset_dialog_ui(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.preset_dialog else {
+            return;
+        };
+        let mut close = false;
+        let mut done = None;
+        let response = egui::Modal::new(egui::Id::unique("preset_dialog")).show(ctx, |ui| {
+            ui.set_width(320.0);
+            match dialog {
+                PresetDialog::Name {
+                    rename,
+                    name,
+                    error,
+                } => {
+                    ui.heading(if *rename {
+                        "Rename preset"
+                    } else {
+                        "New preset"
+                    });
+                    if !*rename {
+                        ui.label("Starts from the current mapping.");
+                    }
+                    let edit = ui.text_edit_singleline(name);
+                    if !edit.has_focus() && !edit.lost_focus() {
+                        edit.request_focus();
+                    }
+                    if let Some(e) = error {
+                        ui.colored_label(Color32::RED, e.as_str());
+                    }
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(if *rename { "Rename" } else { "Create" })
+                            .clicked()
+                            || enter
+                        {
+                            done = Some(name.clone());
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                }
+                PresetDialog::Delete => {
+                    ui.heading("Delete preset");
+                    ui.label(format!(
+                        "Delete \"{}\"? Its file is removed; this can't be undone.",
+                        self.profile.name
+                    ));
+                    ui.horizontal(|ui| {
+                        if ui.button("Delete").clicked() {
+                            done = Some(String::new());
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                }
+            }
+        });
+        if response.should_close() {
+            close = true;
+        }
+        if let Some(name) = done {
+            let result = match dialog {
+                PresetDialog::Name { rename: false, .. } => {
+                    profile::create(&name, &self.bindings).map(Some)
+                }
+                PresetDialog::Name { rename: true, .. } => {
+                    profile::rename(&self.profile, &name).map(Some)
+                }
+                PresetDialog::Delete => profile::delete(&self.profile).map(|()| None),
+            };
+            match result {
+                Ok(Some(entry)) => {
+                    // New: the edited mapping now lives in the new file.
+                    // Rename: same mapping, new name.
+                    self.profiles = profile::list();
+                    settings::save_last_profile(&entry.name);
+                    self.profile = entry;
+                    self.unsaved = false;
+                    self.profile_error = None;
+                    close = true;
+                }
+                Ok(None) => {
+                    self.profiles = profile::list();
+                    self.apply_profile(ProfileEntry::built_in());
+                    close = true;
+                }
+                Err(e) => match dialog {
+                    PresetDialog::Name { error, .. } => *error = Some(format!("{e:#}")),
+                    PresetDialog::Delete => {
+                        self.profile_error = Some(format!("Could not delete the preset: {e:#}"));
+                        close = true;
+                    }
+                },
+            }
+        }
+        if close {
+            self.preset_dialog = None;
         }
     }
 
@@ -440,6 +572,8 @@ impl eframe::App for App {
             }
         });
 
+        self.preset_dialog_ui(ui.ctx());
+
         // Fixed width: a content-sized panel changes width with every value
         // update, which makes the video next to it rescale constantly.
         egui::Panel::right("measurements")
@@ -499,8 +633,18 @@ impl eframe::App for App {
 }
 
 impl App {
-    fn controls_panel(&self, ui: &mut egui::Ui) {
-        ui.heading("Controls");
+    fn controls_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Controls");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.toggle_value(&mut self.editing, "✏ Edit")
+                    .on_hover_text("Edit the mapping; changes apply live");
+            });
+        });
+        if self.editing {
+            self.mapping_editor(ui);
+            return;
+        }
         ui.label("Body → gamepad mapping (live)");
         ui.add_space(4.0);
         // Every column has a fixed width and text never wraps, so the layout
@@ -557,6 +701,143 @@ impl App {
                     ui.end_row();
                 }
             });
+    }
+
+    /// The mapping as editable rows. Every change goes to the capture loop
+    /// at once, so a threshold can be tuned while watching the live value.
+    fn mapping_editor(&mut self, ui: &mut egui::Ui) {
+        if self.profile.path.is_none() {
+            ui.label(
+                egui::RichText::new(
+                    "🔒 The original preset can't be changed. Edits apply live; \
+                     save them as a new preset.",
+                )
+                .weak(),
+            );
+        }
+        ui.horizontal(|ui| {
+            if self.profile.path.is_some()
+                && ui
+                    .add_enabled(self.unsaved, egui::Button::new("💾 Save"))
+                    .clicked()
+            {
+                self.save_mapping();
+            }
+            if ui
+                .button("Save as new preset…")
+                .on_hover_text("Save the current mapping under a new name")
+                .clicked()
+            {
+                self.preset_dialog = Some(PresetDialog::new());
+            }
+            if ui
+                .add_enabled(self.unsaved, egui::Button::new("↶ Revert"))
+                .on_hover_text("Back to the saved preset")
+                .clicked()
+            {
+                self.apply_profile(self.profile.clone());
+            }
+            if self.unsaved {
+                ui.colored_label(Color32::from_rgb(230, 180, 60), "● unsaved");
+            }
+        });
+        ui.add_space(4.0);
+
+        let mut changed = false;
+        let mut remove = None;
+        for (i, b) in self.bindings.iter_mut().enumerate() {
+            let state = self.controls.get(i).copied().unwrap_or_default();
+            let shown = self.readout_controls.get(i).and_then(|c| c.signal);
+            ui.push_id(i, |ui| {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        changed |= target_combo(ui, &mut b.target);
+                        ui.label("←");
+                        changed |= signal_combo(ui, &mut b.signal);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("🗑").on_hover_text("Remove").clicked() {
+                                remove = Some(i);
+                            }
+                            let original = profile::original_kind(b);
+                            let reset = ui
+                                .add_enabled(
+                                    original.is_some_and(|k| k != b.kind),
+                                    egui::Button::new("↺").small(),
+                                )
+                                .on_hover_text("Back to the original values")
+                                .on_disabled_hover_text(if original.is_some() {
+                                    "Already the original values"
+                                } else {
+                                    "The original preset has no binding for this signal and target"
+                                });
+                            if reset.clicked()
+                                && let Some(k) = original
+                            {
+                                b.kind = k;
+                                changed = true;
+                            }
+                        });
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        changed |= kind_editor(ui, &mut b.kind, b.signal.unit());
+                    });
+                    ui.horizontal(|ui| {
+                        let unit = b.signal.unit();
+                        let value = match shown {
+                            Some(v) if unit == "°" => format!("{v:.0}°"),
+                            Some(v) => format!("{v:.2}{unit}"),
+                            None => "–".to_string(),
+                        };
+                        ui.label("now");
+                        fixed_width(ui, 64.0, |ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(value).monospace()).extend(),
+                            )
+                        });
+                        match b.kind {
+                            ControlKind::Button { .. } => button_light(ui, state.output > 0.5),
+                            ControlKind::Axis { bipolar, .. } => {
+                                axis_bar(ui, state.output, bipolar)
+                            }
+                        };
+                    });
+                });
+            });
+        }
+        if let Some(i) = remove {
+            self.bindings.remove(i);
+            changed = true;
+        }
+        if ui.button("+ Add binding").clicked() {
+            self.bindings.push(Binding {
+                signal: Signal::ArmRaise(Side::Right),
+                kind: ControlKind::Button {
+                    on: 60.0,
+                    off: 45.0,
+                    hold: 0.0,
+                },
+                target: Target::A,
+            });
+            changed = true;
+        }
+        if changed {
+            self.unsaved = true;
+            if let Some(w) = &self.worker {
+                w.shared.lock().unwrap().new_bindings = Some(self.bindings.clone());
+            }
+        }
+    }
+
+    /// Writes the edited mapping into the current (custom) preset's file.
+    fn save_mapping(&mut self) {
+        match profile::save(&self.profile, &self.bindings) {
+            Ok(()) => {
+                self.profile_error = None;
+                self.unsaved = false;
+            }
+            Err(e) => self.profile_error = Some(format!("Could not save the preset: {e:#}")),
+        }
     }
 
     fn measurements_panel(&mut self, ui: &mut egui::Ui) {
@@ -645,6 +926,172 @@ impl App {
 
 /// A round indicator: lit when the button is pressed.
 /// Lays out `add` in a cell of exactly `width` points.
+/// A dialog for managing presets.
+enum PresetDialog {
+    /// Ask for a name: a new preset from the current mapping, or a rename.
+    Name {
+        rename: bool,
+        name: String,
+        error: Option<String>,
+    },
+    /// Confirm deleting the current preset.
+    Delete,
+}
+
+impl PresetDialog {
+    fn new() -> Self {
+        Self::Name {
+            rename: false,
+            name: String::new(),
+            error: None,
+        }
+    }
+
+    fn rename(current: &str) -> Self {
+        Self::Name {
+            rename: true,
+            name: current.to_string(),
+            error: None,
+        }
+    }
+}
+
+/// How a preset appears in the picker: the built-in one marked as locked.
+fn preset_label(p: &ProfileEntry) -> String {
+    if p.path.is_none() {
+        format!("🔒 {} (original)", p.name)
+    } else {
+        p.name.clone()
+    }
+}
+
+/// Picker for the gamepad control of a binding. Returns whether it changed.
+fn target_combo(ui: &mut egui::Ui, target: &mut Target) -> bool {
+    let before = *target;
+    egui::ComboBox::from_id_salt("target")
+        .width(90.0)
+        .selected_text(target.label())
+        .show_ui(ui, |ui| {
+            for t in Target::ALL {
+                ui.selectable_value(target, t, t.label());
+            }
+        });
+    *target != before
+}
+
+/// Picker for the body signal of a binding. Returns whether it changed.
+fn signal_combo(ui: &mut egui::Ui, signal: &mut Signal) -> bool {
+    let before = *signal;
+    egui::ComboBox::from_id_salt("signal")
+        .width(170.0)
+        .selected_text(signal.name())
+        .show_ui(ui, |ui| {
+            for s in Signal::all() {
+                ui.selectable_value(signal, s, s.name());
+            }
+        });
+    *signal != before
+}
+
+/// Button/axis switch and its numbers. Returns whether anything changed.
+fn kind_editor(ui: &mut egui::Ui, kind: &mut ControlKind, unit: &str) -> bool {
+    // Degrees are tuned in whole steps, other signals in hundredths.
+    let (speed, decimals) = if unit == "°" { (0.5, 0) } else { (0.01, 2) };
+    let mut changed = false;
+    let was_button = matches!(kind, ControlKind::Button { .. });
+    let mut button = was_button;
+    egui::ComboBox::from_id_salt("kind")
+        .width(64.0)
+        .selected_text(if button { "Button" } else { "Axis" })
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut button, true, "Button");
+            ui.selectable_value(&mut button, false, "Axis");
+        });
+    if button != was_button {
+        *kind = switch_kind(*kind);
+        changed = true;
+    }
+    let mut num = |ui: &mut egui::Ui, label: &str, v: &mut f32| {
+        ui.label(label);
+        changed |= ui
+            .add(
+                egui::DragValue::new(v)
+                    .speed(speed)
+                    .fixed_decimals(decimals),
+            )
+            .changed();
+    };
+    match kind {
+        ControlKind::Button { on, off, hold } => {
+            num(ui, "on", on);
+            num(ui, "off", off);
+            ui.label("hold");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(hold)
+                        .speed(0.05)
+                        .range(0.0..=10.0)
+                        .fixed_decimals(2)
+                        .suffix(" s"),
+                )
+                .changed();
+        }
+        ControlKind::Axis {
+            from,
+            to,
+            bipolar,
+            deadzone,
+            recenter,
+        } => {
+            num(ui, "from", from);
+            num(ui, "to", to);
+            ui.label("dead zone");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(deadzone)
+                        .speed(0.01)
+                        .range(0.0..=0.95)
+                        .fixed_decimals(2),
+                )
+                .changed();
+            ui.label("↺");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(recenter)
+                        .speed(0.05)
+                        .range(0.0..=10.0)
+                        .fixed_decimals(2)
+                        .suffix(" s"),
+                )
+                .on_hover_text("Recenter time: the axis returns to neutral while the signal stays put (0 = off)")
+                .changed();
+            changed |= ui
+                .checkbox(bipolar, "±")
+                .on_hover_text("Bipolar: -1..1 like a stick (off: 0..1 like a trigger)")
+                .changed();
+        }
+    }
+    changed
+}
+
+/// Turns a button into an axis over the same range, or back.
+fn switch_kind(kind: ControlKind) -> ControlKind {
+    match kind {
+        ControlKind::Button { on, off, .. } => ControlKind::Axis {
+            from: off,
+            to: on,
+            bipolar: false,
+            deadzone: 0.0,
+            recenter: 0.0,
+        },
+        ControlKind::Axis { from, to, .. } => ControlKind::Button {
+            on: from + (to - from) * 0.75,
+            off: from + (to - from) * 0.5,
+            hold: 0.0,
+        },
+    }
+}
+
 fn fixed_width<R>(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let size = egui::vec2(width, ui.spacing().interact_size.y);
     ui.allocate_ui_with_layout(
