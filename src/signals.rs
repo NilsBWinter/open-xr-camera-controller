@@ -7,6 +7,8 @@
 //! Conventions: "left/right" is the person's own side. Directional signals
 //! are positive toward the person's right / upward.
 
+use serde::Deserialize;
+
 use crate::angles::{AngleKind, Side};
 use crate::pose::{Joint, Keypoint, MIN_SCORE, Pose};
 
@@ -98,6 +100,73 @@ pub enum Signal {
 }
 
 impl Signal {
+    /// Every signal, in the order pickers list them.
+    pub fn all() -> Vec<Signal> {
+        use AngleKind::*;
+        let mut all = Vec::new();
+        for side in [Side::Left, Side::Right] {
+            for kind in [Shoulder, Elbow, Hip, Knee] {
+                all.push(Self::Angle(kind, side));
+            }
+        }
+        all.push(Self::KneesAngle);
+        for side in [Side::Left, Side::Right] {
+            all.extend([
+                Self::HandHeight(side),
+                Self::ArmOut(side),
+                Self::ArmRaise(side),
+                Self::HandOpen(side),
+            ]);
+        }
+        all.extend([
+            Self::BothArmsRaised,
+            Self::ArmsCrossed,
+            Self::BodyX,
+            Self::HeadX,
+            Self::Jump,
+            Self::Squat,
+            Self::ShoulderHeight,
+            Self::Lean,
+        ]);
+        all
+    }
+
+    /// Stable name in profile files, e.g. `arm_raise.right`.
+    pub fn key(self) -> String {
+        let side = |s: Side| match s {
+            Side::Left => "left",
+            Side::Right => "right",
+        };
+        match self {
+            Self::Angle(kind, s) => {
+                let kind = match kind {
+                    AngleKind::Shoulder => "shoulder",
+                    AngleKind::Elbow => "elbow",
+                    AngleKind::Hip => "hip",
+                    AngleKind::Knee => "knee",
+                };
+                format!("angle.{kind}.{}", side(s))
+            }
+            Self::KneesAngle => "knees_angle".into(),
+            Self::HandHeight(s) => format!("hand_height.{}", side(s)),
+            Self::ArmOut(s) => format!("arm_out.{}", side(s)),
+            Self::ArmRaise(s) => format!("arm_raise.{}", side(s)),
+            Self::HandOpen(s) => format!("hand_open.{}", side(s)),
+            Self::BothArmsRaised => "both_arms_raised".into(),
+            Self::ArmsCrossed => "arms_crossed".into(),
+            Self::BodyX => "body_x".into(),
+            Self::HeadX => "head_x".into(),
+            Self::Jump => "jump".into(),
+            Self::Squat => "squat".into(),
+            Self::ShoulderHeight => "shoulder_height".into(),
+            Self::Lean => "lean".into(),
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Signal> {
+        Self::all().into_iter().find(|s| s.key() == key)
+    }
+
     pub fn name(self) -> String {
         let side = |s: Side| match s {
             Side::Left => "left",
@@ -121,7 +190,6 @@ impl Signal {
         }
     }
 
-    /// Unit suffix for display.
     /// The signals this one is built from. While a button on a combined
     /// gesture is active, buttons on its parts are muted (see `Mapper`), so
     /// raising both arms for Start doesn't also press Y and B.
@@ -132,6 +200,7 @@ impl Signal {
         }
     }
 
+    /// Unit suffix for display.
     pub fn unit(self) -> &'static str {
         match self {
             Self::Angle(..) | Self::KneesAngle | Self::ArmRaise(_) | Self::BothArmsRaised => "°",
@@ -336,6 +405,19 @@ pub fn body_unit(pose: &Pose) -> Option<f32> {
         }
     };
     (unit > 1.0).then_some(unit)
+}
+
+impl<'de> Deserialize<'de> for Signal {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let key = String::deserialize(d)?;
+        Signal::from_key(&key).ok_or_else(|| {
+            let valid: Vec<String> = Signal::all().iter().map(|s| s.key()).collect();
+            serde::de::Error::custom(format!(
+                "unknown signal \"{key}\", valid: {}",
+                valid.join(", ")
+            ))
+        })
+    }
 }
 
 #[cfg(test)]

@@ -79,7 +79,8 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 | 4b | Menu buttons: Start = both arms raised, held 1 s (generic button hold time); Back = arms crossed at the chest, held 1 s. First real game test (Godot demo) 2026-12-20 found the corrupt-frame freeze (fixed v0.7.1) and the missing Start | done: Start v0.8.0 (`feature/start-gesture`, user-tested in the game), Back v0.9.0 (`feature/back-gesture`) |
 | 5 | Output: VR controllers (Valve Index style) via a SteamVR/OpenVR driver fed by the app over local IPC. Needs 3D hand position + orientation, hand open/closed (2b) for grip/trigger | planned |
 | 6 | Tracking-data API for other apps (e.g. OSC/UDP or WebSocket) | idea |
-| 7 | Mapping profiles (TOML) per game + mapping editor in the UI | planned |
+| 7a | Mapping profiles: TOML files per game, picker + ⟳ reload + "Save copy" in the toolbar, last profile remembered, live switch without reconnecting the gamepad | done: v0.13.0 (`feature/mapping-profiles`), user-tested 2026-12-21 |
+| 7b | Mapping editor in the UI (edit bindings, thresholds, targets without touching the file) | planned |
 | 8 | **Placement guide / setup calibration:** help the person stand where tracking works well. Ideas: check that the needed joints are visible with a margin to the frame edges, body height in a good range (not too close/far), roughly centered; show live guidance on the video ("step back", "move left", target outline, green when good); optionally a short setup wizard that also sets the center (`Calibration`) and later per-person ranges | planned (user idea 2026-12-20) |
 
 ## Architecture
@@ -91,8 +92,19 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   **newest** frame in `Arc<Mutex<Shared>>` (older ones are dropped, never queued), then calls a
   callback (`ctx.request_repaint()`). Dropping the worker stops and joins the thread,
   which releases the device. Switching cameras = drop the old worker, start a new one.
+- `src/profile.rs`: mapping profiles. Built-in "Default" (`default_bindings()`, `path: None`) + `*.toml` in
+  `<config>/profiles/`, listed by file stem. Format: `[[binding]]` with `signal = "<key>"`, `target = "<key>"` and
+  `button = { on, off, hold }` or `axis = { from, to, bipolar, deadzone, recenter }` (defaults 0/false), optional
+  top-level `description`. Keys: `Signal::key()` (`arm_raise.right`, `angle.elbow.left`, `both_arms_raised` …,
+  `Signal::all()` lists every signal) and `Target::key()` (`a`, `lb`, `back`, `left_stick_x`, `lt` …,
+  `Target::ALL`). Signal/Target deserialize by key with an error listing valid names; `ControlKind` derives serde
+  (`#[serde(flatten)]` in `Binding`, integers accepted). Files are written by `to_toml()` (hand-formatted inline
+  tables, `{f32}` prints 0.2 not 0.20000000298; header comment explains the format and lists all keys);
+  `save_copy()` writes `<name>-copy[-n].toml`. Profile switch: `App::apply_profile` → `Shared.new_bindings` →
+  capture loop builds a new `Mapper` on the next frame (camera and virtual gamepad stay open; the signal log writes a
+  new header row). A load error keeps the current mapping and shows red in the status bar.
 - `src/settings.rs`: settings kept across restarts as plain files in `$XDG_CONFIG_HOME/open-xr-camera-controller/`
-  (no serde/eframe persistence needed). `last-camera` = name of the camera that last delivered a frame (names, not
+  (no serde/eframe persistence needed). `last-profile` = profile name. `last-camera` = name of the camera that last delivered a frame (names, not
   indices: indices change on replug). `startup_order()` puts it first. `App` tries cameras in that order and moves on
   when one fails before its first frame (`fallbacks`, `got_frame`); a camera picked by hand clears the fallbacks and
   shows its error.
@@ -257,6 +269,8 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - **VR hardware available:** Valve Index (older cabled model) with Lighthouse base stations, headset
   and real Index controllers; SteamVR installed (Index needs to be connected first). SteamVR can also run
   without a headset (null driver). The real controllers are the reference for comparing our emulated ones.
+- **The Bash tool's shell switched to zsh (2026-12-21) and `cargo` is not on its PATH:** prefix commands with
+  `export PATH="$HOME/.cargo/bin:$PATH";`.
 - `v4l2-ctl` is not installed; probe formats with nokhwa's `compatible_camera_formats()` instead.
 
 ## Gotchas
@@ -390,6 +404,8 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - 2026-12-20: Jump → A (standard jump button), right arm raise moved to Y. User wanted jump + step pulses.
 - 2026-12-20: Squat via shoulder height above the remembered floor; jump via shoulder rise gated by feet; jump
   lock (user idea) and step lock. All thresholds from logged user data (`OXR_SIGNAL_LOG`).
+- 2026-12-21: v0.13.0: Mapping profiles (7a) as hand-edited TOML with readable keys (not serde's default enum
+  format); editor (7b) later. Toolbar wraps so the gamepad switch is never cut off.
 - 2026-12-21: v0.12.0: 2c hanging-arm hands: tighter pose crop (0.9 forearm) + refinement, chosen from an offline
   comparison of 12 crop variants on recorded frames (debug dumps + ignored eval test).
 - 2026-12-21: v0.11.0: Start mutes Y/B (parts of a combined gesture) + Y/B hold 0.2 s (user choice over no delay).

@@ -101,6 +101,9 @@ pub struct Shared {
     pub gamepad_enabled: bool,
     /// Gamepad device node or error, while enabled.
     pub gamepad_status: Option<String>,
+    /// A new mapping from the UI (profile switch), picked up on the next
+    /// frame without reopening the camera or the virtual gamepad.
+    pub new_bindings: Option<Vec<Binding>>,
 }
 
 /// Runs a capture loop on its own thread until dropped.
@@ -299,6 +302,14 @@ fn capture_loop(
             .as_ref()
             .map(|p| smoother.smooth(p, dt, height as f32, s.smoothing));
         let calibration = s.calibration;
+        if let Some(bindings) = s.new_bindings.take() {
+            // Fresh state: held buttons of the old mapping are released on
+            // the next gamepad update, as the new controls don't include them.
+            mapper = Mapper::new(bindings);
+            if let Some(log) = &mut signal_log {
+                log.restart_header();
+            }
+        }
         drop(s); // the hand model runs without holding the UI lock
 
         let started = Instant::now();
@@ -376,6 +387,11 @@ struct SignalLog {
 }
 
 impl SignalLog {
+    /// After a mapping change the columns change: a new header row follows.
+    fn restart_header(&mut self) {
+        self.header_written = false;
+    }
+
     /// Signals logged besides the bound ones.
     const EXTRA: [Signal; 5] = [
         Signal::Squat,
