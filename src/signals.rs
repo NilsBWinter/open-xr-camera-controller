@@ -446,6 +446,7 @@ pub mod tests {
         Pose {
             keypoints,
             frame_width: 600.0,
+            frame_height: 450.0,
         }
     }
 

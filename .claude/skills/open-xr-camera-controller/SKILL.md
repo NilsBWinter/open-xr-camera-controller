@@ -77,7 +77,11 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 | 2c | **Hands with arms hanging down** (known limitation of 2b): a lost hanging hand was never found again. Cause: pose crop too big for a fist (not the background). Fix: tighter pose crop + refinement from the failed attempt's landmarks; recorded hanging fists recovered 0% → 88–100%; live both fists found 89–100%, LT/RT 0.9–1.0 | done: v0.12.0 (`feature/hanging-arm-hands`), user-tested 2026-12-21 |
 | 4a | Whole-body moves: jump (A), squat (X), step pulses on the left stick, jump lock + step lock (v0.6.0, PR #6) | done; user-tested with signal logs 2026-12-20; game test pending |
 | 4b | Menu buttons: Start = both arms raised, held 1 s (generic button hold time); Back = arms crossed at the chest, held 1 s. First real game test (Godot demo) 2026-12-20 found the corrupt-frame freeze (fixed v0.7.1) and the missing Start | done: Start v0.8.0 (`feature/start-gesture`, user-tested in the game), Back v0.9.0 (`feature/back-gesture`) |
-| 5 | Output: VR controllers (Valve Index style) via a SteamVR/OpenVR driver fed by the app over local IPC. Needs 3D hand position + orientation, hand open/closed (2b) for grip/trigger | planned |
+| 5 | Output: VR controllers (Valve Index style) via our own SteamVR/OpenVR driver fed by the app over local UDP. User choices 2026-12-21: **support both** headset-on (hands relative to the Index HMD) and no-headset (fixed space); **thin C++ driver**, all logic in Rust | in progress (`feature/vr-driver`) |
+| 5a | Driver skeleton: `vr-driver/` C++ driver adds two controllers at a fixed pose; `scripts/register-vr-driver.sh` | done: loads in the snap SteamVR, both controller icons green (user-checked 2026-12-21) |
+| 5b | App → driver UDP link: hand positions → controller poses, relative to the HMD (or a fixed head). Part 1: `src/vr.rs` sends both hands (body frame, meters) + velocity to `127.0.0.1:41700`; driver places them at the HMD's raw pose, turned by the saved facing yaw, grip pitched 65° down. Part 2: depth from arm foreshortening with a T-pose **Calibrate** button (7 s countdown, 1 s measure; arm lengths + facing yaw), dead zone, averaged body unit, smoothing, perspective correction; UI: 🥽 VR output, Height, Width, Calibrate, "forward L/R" in the status bar | done, user-tested 2026-12-21: controllers at the sides with hanging arms, facing front, move forward when reaching, no shaking. Forward reach probably short (log: T-pose upper arm 0.44 vs 0.50–0.59 in other poses) |
+| 5c | Inputs: Index-like input profile ("knuckles"), grip/trigger from hand openness, buttons via presets | planned |
+| 5d | Hands instead of controllers: skeletal input (31 bones/hand, `/input/skeleton/left|right`) with finger curl from the hand landmarks blended between open and fist poses, plus hand orientation from forearm + palm. User asked 2026-12-21 for tracked hands as a controller alternative; order agreed: 5b depth → 5d hands → 5c inputs (curl also gives grip/trigger) | next |
 | 6 | Tracking-data API for other apps (e.g. OSC/UDP or WebSocket) | idea |
 | 7a | Mapping profiles: TOML files per game, picker + ⟳ reload + "Save copy" in the toolbar, last profile remembered, live switch without reconnecting the gamepad | done: v0.13.0 (`feature/mapping-profiles`), user-tested 2026-12-21 |
 | 7b | Mapping editor in the UI + preset management (user request): "✏ Edit" in the Controls panel (target ← signal, Button/Axis, numbers, 🗑, ↺ back to original, + Add, live apply), 💾 Save / Save as new preset… / ↶ Revert; locked "🔒 Default (original)"; ⋯ menu New/Rename/Delete | done: v0.14.0 (`feature/mapping-editor`), user-tested 2026-12-21 |
@@ -115,6 +119,16 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   allowed. `save()` overwrites a preset file and keeps its `description` (hand-written comments are lost). Profile switch: `App::apply_profile` → `Shared.new_bindings` →
   capture loop builds a new `Mapper` on the next frame (camera and virtual gamepad stay open; the signal log writes a
   new header row). A load error keeps the current mapping and shows red in the status bar.
+- **`vr-driver/`** (C++17, built by `make -C vr-driver`, also run by `scripts/register-vr-driver.sh`): SteamVR driver
+  `oxr_camera`. `src/driver.cpp` = `HmdDriverFactory` → `Provider` (IServerTrackedDeviceProvider_004) → two
+  `Controller`s (ITrackedDeviceServerDriver_005, serials `oxr_camera_left/right`, role hint, render model borrowed
+  from `{indexcontroller}valve_controller_knu_1_0_left/right`, input profile
+  `{oxr_camera}/input/oxr_camera_controller_profile.json`); poses pushed in `RunFrame`. Driver folder
+  `vr-driver/oxr_camera/` (`driver.vrdrivermanifest` with `alwaysActivate`, `resources/`, built
+  `bin/linux64/driver_oxr_camera.so`, git-ignored). Valve header vendored in `vr-driver/third_party/openvr/`
+  (`openvr_driver.h` SDK 2.18.4 + BSD LICENSE), included with `-isystem` (its own warnings). Linked with
+  `-static-libstdc++ -static-libgcc`; still needs glibc 2.38 (fine: the Steam snap's base core26 has 2.43). Keep it
+  thin: a driver crash takes SteamVR down.
 - `src/settings.rs`: settings kept across restarts as plain files in `$XDG_CONFIG_HOME/open-xr-camera-controller/`
   (no serde/eframe persistence needed). `last-profile` = profile name. `last-camera` = name of the camera that last delivered a frame (names, not
   indices: indices change on replug). `startup_order()` puts it first. `App` tries cameras in that order and moves on
@@ -278,6 +292,43 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   so no own rule was needed. A target mini-PC without Steam needs a rule, e.g.
   `KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"`
   (or `GROUP="input", MODE="0660"` + user in `input`). The created event node is readable by the user (joystick uaccess).
+- **SteamVR needs the native Steam package, not the snap** (2026-12-21): in the Steam snap the compositor fails
+  (`CHmdWindowSDL: Couldn't create wayland display`, popup "Failed to connect to window manager (497)"); Valve: the
+  snap/flatpak break DRM leasing. The user switched to Valve's `steam.deb` (`steam-launcher`, udev rules
+  `60-steam-vr.rules`); the snap was removed. With native Steam on **GNOME 50 Wayland + AMD RX 6900 XT** direct mode
+  works (`Acquired drm display!`, 120 Hz). Paths: SteamVR `~/.local/share/Steam/steamapps/common/SteamVR`, logs
+  `~/.local/share/Steam/logs/` (`vrserver.txt`: driver lines prefixed `oxr_camera:` / `[oxr_camera]`;
+  `vrcompositor.txt` for display), registry `~/.config/openvr/openvrpaths.vrpath` (the register script handles
+  native and snap registries; SteamVR must be closed). **First-run setup** wants sudo for
+  `setcap CAP_SYS_NICE=eip …/bin/linux64/vrcompositor-launcher`, but its zenity prompt fails (missing GTK2) and it logs
+  "user declined superuser request": run that setcap by hand. Read poses headless: `cd …/SteamVR/bin/linux64 &&
+  LD_LIBRARY_PATH=$PWD ./vrcmd --pollposes` (CSV: index, x, y, z, rotation; works while vrserver runs).
+- **Index USB trouble:** the headset's USB HID parts dropped out several times (`Lighthouse IMU HID device error`,
+  then lighthouse "Unable to read device config … Rejecting it" and a watchdog abort = error 301); after a power cycle
+  the port gave `device descriptor read … error -110`. **A PC reboot fixed it.** Not related to our driver.
+- **Driver poses are in SteamVR's raw tracking space**, not the room-setup (standing) space: a fixed y = 1.1 floated
+  far above the user's head (raw origin is set by the base stations). Place controllers relative to the HMD's raw
+  pose (`GetRawTrackedDevicePoses`), which is in the same space.
+- **Hands overshoot sideways in VR (2D → 3D):** the camera sees hands in front of the body enlarged *about the image
+  center* (perspective), so x measured from the shoulder center is too big; a one-sided offset appears when the person
+  isn't centered or the camera is turned (user test 2026-12-21: camera on a tripod turned a bit, little room). The
+  Width setting (`vr-width-scale`, default 100 %) remains as a fine-tune; 5b part 2 corrects perspective about the image
+  center with the estimated depth (assumed webcam HFOV 65°); a placement guide (roadmap 8) would help to stand centered.
+- **VR depth from a 2D camera (5b part 2, logs 2026-12-21, `OXR_VR_LOG=<file.csv>` writes per hand and frame: body
+  unit, seen/calibrated segment lengths, scores, x, y, forward):** depth = sqrt(L² − seen²) per arm segment is very
+  sensitive to the scale. **Don't learn arm lengths while the person moves:** a running maximum, and even a slow
+  high-percentile tracker, drifted up to +30 %, because the body unit (torso px) varies ±15 % with posture (shrug,
+  lean, arms raised) and is a shoulder-width guess when the hips are out of view (close to the camera: 240 vs 155 px).
+  Result: hands 0.4 m in front with hanging arms. Fix: explicit **T-pose calibration** (only frames with both arms
+  level and out, hips visible; median; plausibility check), averaged body unit, dead zone `DEPTH_MARGIN` 0.25,
+  smoothing. MoveNet arm segments are shorter relative to the torso than anatomy tables (0.50 + 0.47 torso lengths,
+  not 0.64 + 0.50). Replay a recorded log offline in Python to tune constants before asking for a new live test.
+- **Index controller render model axes:** in `valve_controller_knu_1_0_*` the origin is at the top of the ring and the
+  grip runs toward **+z** (0.02…0.20 m). With an unrotated pose it lies flat, grip pointing back into the body
+  ("faces backwards"); the driver pitches it 65° about x so the grip points down.
+- **"3D Camera: eTronVideo" is the Valve Index headset's front camera** (USB 28de:2400), not a separate camera.
+- **Index HMD standby:** lying still, the headset enters standby; once its USB HID devices then errored and SteamVR
+  showed it "off" until woken/restarted. Not related to our driver.
 - **VR hardware available:** Valve Index (older cabled model) with Lighthouse base stations, headset
   and real Index controllers; SteamVR installed (Index needs to be connected first). SteamVR can also run
   without a headset (null driver). The real controllers are the reference for comparing our emulated ones.
@@ -419,6 +470,8 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - 2026-12-20: Jump → A (standard jump button), right arm raise moved to Y. User wanted jump + step pulses.
 - 2026-12-20: Squat via shoulder height above the remembered floor; jump via shoulder rise gated by feet; jump
   lock (user idea) and step lock. All thresholds from logged user data (`OXR_SIGNAL_LOG`).
+- 2026-12-21: VR (5): own thin C++ OpenVR driver + Rust app over local UDP (no maintained Rust driver crate; hobo_vr
+  has Linux issues). Support both headset-relative and no-headset placement (user).
 - 2026-12-21: v0.14.0: Mapping editor with live apply (state kept while tuning) + presets: locked original,
   named custom presets with rename/delete, per-binding reset to original (all user-chosen).
 - 2026-12-21: v0.13.0: Mapping profiles (7a) as hand-edited TOML with readable keys (not serde's default enum

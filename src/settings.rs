@@ -8,6 +8,8 @@ use crate::camera::CameraDevice;
 const APP_DIR: &str = "open-xr-camera-controller";
 const LAST_CAMERA_FILE: &str = "last-camera";
 const LAST_PROFILE_FILE: &str = "last-profile";
+const BODY_HEIGHT_FILE: &str = "body-height";
+const VR_WIDTH_SCALE_FILE: &str = "vr-width-scale";
 
 pub fn config_dir() -> Option<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
@@ -42,6 +44,24 @@ pub fn load_last_camera() -> Option<String> {
 /// plugged in again, names don't.
 pub fn save_last_camera(name: &str) {
     save(LAST_CAMERA_FILE, name);
+}
+
+/// The person's body height in meters, if saved.
+pub fn load_body_height() -> Option<f32> {
+    load(BODY_HEIGHT_FILE)?.parse().ok()
+}
+
+pub fn save_body_height(meters: f32) {
+    save(BODY_HEIGHT_FILE, &format!("{meters:.2}"));
+}
+
+/// Scale of the hands' sideways distance in VR (1.0 = as measured), if saved.
+pub fn load_vr_width_scale() -> Option<f32> {
+    load(VR_WIDTH_SCALE_FILE)?.parse().ok()
+}
+
+pub fn save_vr_width_scale(scale: f32) {
+    save(VR_WIDTH_SCALE_FILE, &format!("{scale:.2}"));
 }
 
 /// Name of the mapping profile used last, if one was saved.

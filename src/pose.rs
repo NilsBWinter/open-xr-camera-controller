@@ -77,6 +77,8 @@ pub struct Pose {
     pub keypoints: [Keypoint; NUM_JOINTS],
     /// Width of the frame the keypoints refer to, in pixels.
     pub frame_width: f32,
+    /// Height of that frame, in pixels.
+    pub frame_height: f32,
 }
 
 impl Pose {
@@ -166,6 +168,7 @@ impl PoseEstimator {
         Ok(Pose {
             keypoints,
             frame_width: width as f32,
+            frame_height: height as f32,
         })
     }
 }
