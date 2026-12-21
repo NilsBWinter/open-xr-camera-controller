@@ -79,7 +79,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 | 4b | Menu buttons: Start = both arms raised, held 1 s (generic button hold time); Back = arms crossed at the chest, held 1 s. First real game test (Godot demo) 2026-12-20 found the corrupt-frame freeze (fixed v0.7.1) and the missing Start | done: Start v0.8.0 (`feature/start-gesture`, user-tested in the game), Back v0.9.0 (`feature/back-gesture`) |
 | 5 | Output: VR controllers (Valve Index style) via our own SteamVR/OpenVR driver fed by the app over local UDP. User choices 2026-12-21: **support both** headset-on (hands relative to the Index HMD) and no-headset (fixed space); **thin C++ driver**, all logic in Rust | in progress (`feature/vr-driver`) |
 | 5a | Driver skeleton: `vr-driver/` C++ driver adds two controllers at a fixed pose; `scripts/register-vr-driver.sh` | done: loads in the snap SteamVR, both controller icons green (user-checked 2026-12-21) |
-| 5b | App → driver UDP link: hand positions (2D + estimated depth) → controller poses, relative to the HMD or a fixed head | planned |
+| 5b | App → driver UDP link: hand positions (2D + estimated depth) → controller poses, relative to the HMD or a fixed head. Part 1: `src/vr.rs` sends both hands (body frame, meters, fixed depth 0.3 m) + velocity to `127.0.0.1:41700`; driver places them at the HMD's raw pose, rotated by the yaw saved with "Face camera"; UI: 🥽 VR output, Height, Width (sideways scale), Face camera | part 1 user-tested 2026-12-21: controllers follow the hands; sideways overshoot fixed with Width; remaining one-sided offset came from a turned camera. Part 2 (depth) planned |
 | 5c | Inputs: Index-like input profile ("knuckles"), grip/trigger from hand openness, buttons via presets | planned |
 | 5d | Hand orientation from the forearm, finger curl (skeletal input) | idea |
 | 6 | Tracking-data API for other apps (e.g. OSC/UDP or WebSocket) | idea |
@@ -309,6 +309,11 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - **Driver poses are in SteamVR's raw tracking space**, not the room-setup (standing) space: a fixed y = 1.1 floated
   far above the user's head (raw origin is set by the base stations). Place controllers relative to the HMD's raw
   pose (`GetRawTrackedDevicePoses`), which is in the same space.
+- **Hands overshoot sideways in VR (2D → 3D):** the camera sees hands in front of the body enlarged *about the image
+  center* (perspective), so x measured from the shoulder center is too big; a one-sided offset appears when the person
+  isn't centered or the camera is turned (user test 2026-12-21: camera on a tripod turned a bit, little room). The
+  Width setting (`vr-width-scale`, default 100 %) is a stopgap; a proper fix needs the depth estimate (5b part 2) and a
+  perspective correction about the image center, plus a placement guide (roadmap 8) to stand centered and square.
 - **"3D Camera: eTronVideo" is the Valve Index headset's front camera** (USB 28de:2400), not a separate camera.
 - **Index HMD standby:** lying still, the headset enters standby; once its USB HID devices then errored and SteamVR
   showed it "off" until woken/restarted. Not related to our driver.

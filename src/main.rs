@@ -10,6 +10,7 @@ mod profile;
 mod settings;
 mod signals;
 mod smoothing;
+mod vr;
 
 use angles::{AngleKind, Side};
 use camera::{CameraDevice, CameraWorker, list_cameras};
@@ -64,6 +65,14 @@ struct App {
     /// Send controls to the virtual gamepad. Off at start: body movement
     /// must never reach a game unless the user switched it on.
     gamepad_enabled: bool,
+    /// Send hand positions to the SteamVR driver. Off at start, like the gamepad.
+    vr_enabled: bool,
+    /// The person's height in meters, scales hand positions for VR.
+    body_height: f32,
+    /// Scale of the hands' sideways distance in VR (1.0 = as measured).
+    vr_width_scale: f32,
+    /// "Face camera" was clicked; handed to the worker once.
+    vr_calibrate: bool,
     /// Active body → controller mapping (sent to the worker on camera start
     /// and on a profile switch).
     bindings: Vec<Binding>,
@@ -156,6 +165,10 @@ impl App {
             smoothing: SmoothingConfig::default(),
             calibration: Calibration::default(),
             gamepad_enabled: false,
+            vr_enabled: false,
+            body_height: settings::load_body_height().unwrap_or(1.75),
+            vr_width_scale: settings::load_vr_width_scale().unwrap_or(1.0),
+            vr_calibrate: false,
             bindings: default_bindings(),
             profiles: profile::list(),
             profile: ProfileEntry::built_in(),
@@ -447,6 +460,10 @@ impl App {
             s.smoothing = self.smoothing;
             s.calibration = self.calibration;
             s.gamepad_enabled = self.gamepad_enabled;
+            s.vr_enabled = self.vr_enabled;
+            s.body_height = self.body_height;
+            s.vr_width_scale = self.vr_width_scale;
+            s.vr_calibrate |= std::mem::take(&mut self.vr_calibrate);
             s.latest.take()
         }) else {
             return;
@@ -530,6 +547,54 @@ impl eframe::App for App {
                     .on_hover_text(
                         "Create a virtual Xbox-style controller and send the mapped inputs to it",
                     );
+                ui.separator();
+                ui.checkbox(&mut self.vr_enabled, "🥽 VR output")
+                    .on_hover_text(
+                        "Send your hand positions to the SteamVR driver (virtual controllers)",
+                    );
+                if self.vr_enabled {
+                    ui.label("Height");
+                    let height = ui
+                        .add(
+                            egui::DragValue::new(&mut self.body_height)
+                                .speed(0.01)
+                                .range(1.0..=2.3)
+                                .fixed_decimals(2)
+                                .suffix(" m"),
+                        )
+                        .on_hover_text("Your body height: scales your hand positions in VR");
+                    if height.changed() {
+                        settings::save_body_height(self.body_height);
+                    }
+                    ui.label("Width");
+                    let mut percent = self.vr_width_scale * 100.0;
+                    let width = ui
+                        .add(
+                            egui::DragValue::new(&mut percent)
+                                .speed(1.0)
+                                .range(50.0..=150.0)
+                                .fixed_decimals(0)
+                                .suffix(" %"),
+                        )
+                        .on_hover_text(
+                            "Scales how far left/right the controllers go: lower it if \
+                             they end up outside your real hands",
+                        );
+                    if width.changed() {
+                        self.vr_width_scale = percent / 100.0;
+                        settings::save_vr_width_scale(self.vr_width_scale);
+                    }
+                    if ui
+                        .button("Face camera")
+                        .on_hover_text(
+                            "Look straight at the camera with the headset on, then click: \
+                             saves which way \"toward the camera\" is in VR",
+                        )
+                        .clicked()
+                    {
+                        self.vr_calibrate = true;
+                    }
+                }
             });
         });
 
@@ -555,6 +620,16 @@ impl eframe::App for App {
                     if s.skipped_frames > 0 {
                         ui.label(format!("|   {} corrupt frames skipped", s.skipped_frames))
                             .on_hover_text("The camera sent frames that could not be decoded; they were dropped");
+                    }
+                    match &s.vr_status {
+                        Some(v) if v.contains("error") => {
+                            ui.colored_label(Color32::RED, v);
+                        }
+                        Some(v) => {
+                            ui.label("|");
+                            ui.colored_label(Color32::from_rgb(60, 220, 90), v);
+                        }
+                        None => {}
                     }
                     match &s.gamepad_status {
                         Some(g) if g.contains("error") => {

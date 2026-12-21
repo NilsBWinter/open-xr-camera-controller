@@ -2,12 +2,23 @@
 //
 // Adds two virtual hand controllers (left/right) to SteamVR. The driver is
 // kept deliberately thin: all tracking and mapping logic lives in the Rust
-// app, which will feed poses and inputs to this driver over a local socket
-// (roadmap 5b/5c). A crash here takes SteamVR down, so keep it simple.
+// app, which sends hand positions over UDP (see `Packet`). A crash here takes
+// SteamVR down, so keep it simple: no threads, no allocations per frame.
 //
-// Step 5a: the controllers show up at a fixed spot in front of the play
-// space origin, to prove that building, registering and loading work.
+// Placement: the app sends each hand relative to the head, in meters, in a
+// body frame (x = person's right, y = up, z = forward). The driver puts the
+// head at the headset's raw pose (the same raw tracking space our poses are
+// in) and turns the body frame to the "facing" direction: the headset's yaw
+// saved when the app asks to calibrate ("Face camera"), or the headset's
+// current yaw until then. Without a headset the head is fixed at 1.6 m.
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cmath>
 #include <cstring>
 #include <string>
 
@@ -17,6 +28,38 @@ using namespace vr;
 
 namespace {
 
+// Must match src/vr.rs.
+constexpr uint16_t kPort = 41700;
+constexpr char kMagic[4] = {'O', 'X', 'R', 'C'};
+constexpr uint8_t kVersion = 1;
+constexpr uint8_t kFlagCalibrateFacing = 1;
+// A hand counts as lost when no packet came for this long.
+constexpr double kStaleSeconds = 0.5;
+// Velocity extrapolation is only trusted this far past the last packet.
+constexpr double kMaxExtrapolation = 0.1;
+// Head position when there is no headset (raw space), meters.
+constexpr double kNoHmdHeadHeight = 1.6;
+
+#pragma pack(push, 1)
+struct WireHand {
+    uint8_t valid;
+    uint8_t pad[3];
+    float pos[3];  // meters, body frame, relative to the head
+    float vel[3];  // meters/second, body frame
+};
+struct Packet {
+    char magic[4];
+    uint8_t version;
+    uint8_t flags;
+    uint16_t reserved;
+    uint32_t seq;
+    WireHand hands[2];  // left, right
+};
+#pragma pack(pop)
+static_assert(sizeof(Packet) == 12 + 2 * 28, "wire format");
+
+using Clock = std::chrono::steady_clock;
+
 void Log(const std::string &message) {
     if (IVRDriverLog *log = VRDriverLog()) {
         log->Log(("[oxr_camera] " + message + "\n").c_str());
@@ -24,6 +67,26 @@ void Log(const std::string &message) {
 }
 
 HmdQuaternion_t Identity() { return {1.0, 0.0, 0.0, 0.0}; }
+
+// Rotation about the vertical axis.
+HmdQuaternion_t YawQuaternion(double yaw) {
+    return {std::cos(yaw / 2), 0.0, std::sin(yaw / 2), 0.0};
+}
+
+// Body frame (x right, y up, z forward) to raw space, turned by `yaw`.
+// OpenVR: x right, y up, -z forward.
+void BodyToWorld(const float in[3], double yaw, double out[3]) {
+    const double x = in[0], y = in[1], z = -in[2];
+    out[0] = x * std::cos(yaw) + z * std::sin(yaw);
+    out[1] = y;
+    out[2] = -x * std::sin(yaw) + z * std::cos(yaw);
+}
+
+// Where the head is and which way the body faces, in raw space.
+struct Head {
+    double pos[3] = {0.0, kNoHmdHeadHeight, 0.0};
+    double yaw = 0.0;
+};
 
 class Controller : public ITrackedDeviceServerDriver {
 public:
@@ -59,25 +122,44 @@ public:
     void DebugRequest(const char *, char *response, uint32_t size) override {
         if (size > 0) response[0] = '\0';
     }
+    DriverPose_t GetPose() override { return pose_; }
 
-    DriverPose_t GetPose() override {
+    // A new hand state from the app.
+    void Receive(const WireHand &hand, Clock::time_point when) {
+        hand_ = hand;
+        received_ = when;
+        has_data_ = true;
+    }
+
+    void RunFrame(const Head &head, Clock::time_point now) {
+        if (object_id_ == k_unTrackedDeviceIndexInvalid) return;
         DriverPose_t pose = {};
         pose.qWorldFromDriverRotation = Identity();
         pose.qDriverFromHeadRotation = Identity();
-        pose.qRotation = Identity();
-        // Meters: x right, y up, -z forward. Chest height, half a meter ahead.
-        pose.vecPosition[0] = IsLeft() ? -0.25 : 0.25;
-        pose.vecPosition[1] = 1.1;
-        pose.vecPosition[2] = -0.5;
-        pose.result = TrackingResult_Running_OK;
-        pose.poseIsValid = true;
+        pose.qRotation = YawQuaternion(head.yaw);
         pose.deviceIsConnected = true;
-        return pose;
-    }
 
-    void RunFrame() {
-        if (object_id_ == k_unTrackedDeviceIndexInvalid) return;
-        DriverPose_t pose = GetPose();
+        const double age = std::chrono::duration<double>(now - received_).count();
+        if (!has_data_ || !hand_.valid || age > kStaleSeconds) {
+            // Keep the last position, but tell SteamVR it isn't tracked.
+            for (int i = 0; i < 3; ++i) pose.vecPosition[i] = pose_.vecPosition[i];
+            pose.result = TrackingResult_Running_OutOfRange;
+            pose.poseIsValid = false;
+        } else {
+            double offset[3], velocity[3];
+            BodyToWorld(hand_.pos, head.yaw, offset);
+            BodyToWorld(hand_.vel, head.yaw, velocity);
+            for (int i = 0; i < 3; ++i) {
+                pose.vecPosition[i] = head.pos[i] + offset[i];
+                pose.vecVelocity[i] = age <= kMaxExtrapolation ? velocity[i] : 0.0;
+            }
+            // The position is from `age` seconds ago; SteamVR predicts forward
+            // from there with the velocity.
+            pose.poseTimeOffset = -std::fmin(age, kMaxExtrapolation);
+            pose.result = TrackingResult_Running_OK;
+            pose.poseIsValid = true;
+        }
+        pose_ = pose;
         VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, pose, sizeof(DriverPose_t));
     }
 
@@ -86,13 +168,18 @@ private:
 
     ETrackedControllerRole role_;
     uint32_t object_id_ = k_unTrackedDeviceIndexInvalid;
+    WireHand hand_ = {};
+    bool has_data_ = false;
+    Clock::time_point received_;
+    DriverPose_t pose_ = {};
 };
 
 class Provider : public IServerTrackedDeviceProvider {
 public:
     EVRInitError Init(IVRDriverContext *context) override {
         VR_INIT_SERVER_DRIVER_CONTEXT(context);
-        Log("driver loaded (step 5a: fixed poses)");
+        Log("driver loaded (step 5b: hand positions over UDP)");
+        OpenSocket();
         for (Controller *c : {&left_, &right_}) {
             if (!VRServerDriverHost()->TrackedDeviceAdded(c->Serial(),
                                                           TrackedDeviceClass_Controller, c)) {
@@ -102,12 +189,20 @@ public:
         return VRInitError_None;
     }
 
-    void Cleanup() override { VR_CLEANUP_SERVER_DRIVER_CONTEXT(); }
+    void Cleanup() override {
+        if (socket_ >= 0) close(socket_);
+        socket_ = -1;
+        VR_CLEANUP_SERVER_DRIVER_CONTEXT();
+    }
+
     const char *const *GetInterfaceVersions() override { return k_InterfaceVersions; }
 
     void RunFrame() override {
-        left_.RunFrame();
-        right_.RunFrame();
+        const Clock::time_point now = Clock::now();
+        ReadPackets(now);
+        const Head head = CurrentHead();
+        left_.RunFrame(head, now);
+        right_.RunFrame(head, now);
     }
 
     bool ShouldBlockStandbyMode() override { return false; }
@@ -115,8 +210,80 @@ public:
     void LeaveStandby() override {}
 
 private:
+    void OpenSocket() {
+        socket_ = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+        sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(kPort);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (socket_ < 0 || bind(socket_, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0) {
+            Log("could not listen on 127.0.0.1:" + std::to_string(kPort) + ": " +
+                std::strerror(errno));
+            if (socket_ >= 0) close(socket_);
+            socket_ = -1;
+            return;
+        }
+        Log("listening on 127.0.0.1:" + std::to_string(kPort));
+    }
+
+    // Takes every waiting packet; the newest wins.
+    void ReadPackets(Clock::time_point now) {
+        if (socket_ < 0) return;
+        Packet packet;
+        for (;;) {
+            const ssize_t n = recv(socket_, &packet, sizeof packet, 0);
+            if (n < 0) break;  // EAGAIN: nothing more waiting
+            if (n != static_cast<ssize_t>(sizeof packet) ||
+                std::memcmp(packet.magic, kMagic, 4) != 0 || packet.version != kVersion) {
+                if (!warned_bad_packet_) {
+                    Log("ignoring a packet with the wrong size, magic or version");
+                    warned_bad_packet_ = true;
+                }
+                continue;
+            }
+            if (!receiving_) {
+                Log("receiving hand positions from the app");
+                receiving_ = true;
+            }
+            left_.Receive(packet.hands[0], now);
+            right_.Receive(packet.hands[1], now);
+            if (packet.flags & kFlagCalibrateFacing) calibrate_requested_ = true;
+        }
+    }
+
+    // The headset's raw pose, or the fixed head without one.
+    Head CurrentHead() {
+        Head head;
+        TrackedDevicePose_t poses[k_unTrackedDeviceIndex_Hmd + 1] = {};
+        VRServerDriverHost()->GetRawTrackedDevicePoses(0.0f, poses, k_unTrackedDeviceIndex_Hmd + 1);
+        const TrackedDevicePose_t &hmd = poses[k_unTrackedDeviceIndex_Hmd];
+        if (hmd.bPoseIsValid) {
+            const HmdMatrix34_t &m = hmd.mDeviceToAbsoluteTracking;
+            for (int i = 0; i < 3; ++i) head.pos[i] = m.m[i][3];
+            // The headset looks along its -z axis; yaw of that, about +y.
+            const double fx = -m.m[0][2], fz = -m.m[2][2];
+            const double hmd_yaw = std::atan2(-fx, -fz);
+            if (calibrate_requested_) {
+                facing_yaw_ = hmd_yaw;
+                has_facing_ = true;
+                calibrate_requested_ = false;
+                Log("facing direction saved");
+            }
+            head.yaw = has_facing_ ? facing_yaw_ : hmd_yaw;
+        } else {
+            head.yaw = has_facing_ ? facing_yaw_ : 0.0;
+        }
+        return head;
+    }
+
     Controller left_{TrackedControllerRole_LeftHand};
     Controller right_{TrackedControllerRole_RightHand};
+    int socket_ = -1;
+    bool receiving_ = false;
+    bool warned_bad_packet_ = false;
+    bool calibrate_requested_ = false;
+    bool has_facing_ = false;
+    double facing_yaw_ = 0.0;
 };
 
 Provider g_provider;

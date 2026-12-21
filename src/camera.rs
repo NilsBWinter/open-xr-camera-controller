@@ -14,6 +14,7 @@ use std::{
 
 use anyhow::{Result, bail};
 
+use crate::vr::VrSender;
 use crate::{
     angles::Side,
     gamepad::{GamepadState, VirtualGamepad},
@@ -104,6 +105,17 @@ pub struct Shared {
     /// A new mapping from the UI (profile switch), picked up on the next
     /// frame without reopening the camera or the virtual gamepad.
     pub new_bindings: Option<Vec<Binding>>,
+    /// Send hand positions to the SteamVR driver (set by the UI, off at start).
+    pub vr_enabled: bool,
+    /// VR output state or error, while enabled.
+    pub vr_status: Option<String>,
+    /// One-shot from the UI: the driver saves the headset's direction as
+    /// "facing the camera" with the next packet.
+    pub vr_calibrate: bool,
+    /// The person's height in meters (scales hand positions); 0 = unset.
+    pub body_height: f32,
+    /// Scale of the hands' sideways distance (1.0 = as measured).
+    pub vr_width_scale: f32,
 }
 
 /// Runs a capture loop on its own thread until dropped.
@@ -249,6 +261,8 @@ fn capture_loop(
     // removed) when it is disabled or this loop ends.
     let mut gamepad: Option<VirtualGamepad> = None;
     let mut gamepad_enabled = false;
+    let mut vr_enabled = false;
+    let mut vr: Option<VrSender> = None;
     let mut signal_log = SignalLog::from_env();
     let mut frame_dump = crate::debug_dump::DumpDir::from_env("OXR_FRAME_DIR");
 
@@ -355,6 +369,36 @@ fn capture_loop(
         {
             s.gamepad_status = Some(format!("Gamepad error: {e}"));
             gamepad = None;
+        }
+
+        if s.vr_enabled != vr_enabled {
+            vr_enabled = s.vr_enabled;
+            vr = None;
+            s.vr_status = None;
+            if vr_enabled {
+                match VrSender::new() {
+                    Ok(v) => {
+                        s.vr_status = Some(format!("VR on (127.0.0.1:{})", crate::vr::PORT));
+                        vr = Some(v);
+                    }
+                    Err(e) => s.vr_status = Some(format!("VR error: {e:#}")),
+                }
+            }
+        }
+        if let Some(v) = &mut vr {
+            let body_height = if s.body_height > 0.0 {
+                s.body_height
+            } else {
+                1.75
+            };
+            let hands = pose.as_ref().map_or([None; 2], |p| {
+                crate::vr::hand_positions(p, body_height, s.vr_width_scale)
+            });
+            let calibrate = std::mem::take(&mut s.vr_calibrate);
+            if let Err(e) = v.send(hands, calibrate, dt) {
+                s.vr_status = Some(format!("VR error: {e:#}"));
+                vr = None;
+            }
         }
 
         s.latest = Some(Frame {
