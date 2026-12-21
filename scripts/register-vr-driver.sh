@@ -3,24 +3,25 @@
 # loads it next time it starts. `--remove` unregisters it again.
 #
 # SteamVR keeps its driver list in openvrpaths.vrpath ("external_drivers").
-# With the Steam snap that file lives inside the snap's home; a backup is
-# written next to it before every change. Close SteamVR first: it may
-# rewrite the file while running.
+# The native Steam package keeps it in ~/.config/openvr, the Steam snap in its
+# own home; both are updated, with a backup next to each before every
+# change. Close SteamVR first: it may rewrite the file while running.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 DRIVER_DIR="$(pwd)/vr-driver/oxr_camera"
 
-VRPATH=""
+# Every SteamVR registry found: the native Steam package and the Steam snap
+# (the snap can't drive the headset display, see the project skill).
+VRPATHS=()
 for candidate in \
-  "$HOME/snap/steam/common/.config/openvr/openvrpaths.vrpath" \
-  "$HOME/.config/openvr/openvrpaths.vrpath"; do
+  "$HOME/.config/openvr/openvrpaths.vrpath" \
+  "$HOME/snap/steam/common/.config/openvr/openvrpaths.vrpath"; do
   if [ -f "$candidate" ]; then
-    VRPATH="$candidate"
-    break
+    VRPATHS+=("$candidate")
   fi
 done
-if [ -z "$VRPATH" ]; then
+if [ ${#VRPATHS[@]} -eq 0 ]; then
   echo "openvrpaths.vrpath not found: start SteamVR once, then run this again." >&2
   exit 1
 fi
@@ -37,8 +38,9 @@ else
   make -C vr-driver
 fi
 
+for VRPATH in "${VRPATHS[@]}"; do
 cp "$VRPATH" "$VRPATH.bak"
-python3 -I - "$VRPATH" "$DRIVER_DIR" "$ACTION" <<'EOF'
+python3 -I - "$VRPATH" "$DRIVER_DIR" "$ACTION" <<'EOF2'
 import json, sys
 path, driver, action = sys.argv[1:]
 with open(path) as f:
@@ -51,4 +53,5 @@ with open(path, "w") as f:
     json.dump(data, f, indent="\t")
 print(("Registered " if action == "add" else "Unregistered ") + driver)
 print("in " + path)
-EOF
+EOF2
+done

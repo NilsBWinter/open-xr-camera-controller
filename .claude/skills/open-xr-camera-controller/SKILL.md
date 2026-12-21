@@ -292,12 +292,23 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   so no own rule was needed. A target mini-PC without Steam needs a rule, e.g.
   `KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"`
   (or `GROUP="input", MODE="0660"` + user in `input`). The created event node is readable by the user (joystick uaccess).
-- **SteamVR (Steam snap):** install `~/snap/steam/common/.local/share/Steam/steamapps/common/SteamVR`, logs in
-  `~/snap/steam/common/.local/share/Steam/logs/` (`vrserver.txt`: driver lines are prefixed `oxr_camera:` /
-  `[oxr_camera]`), driver registry `~/snap/steam/common/.config/openvr/openvrpaths.vrpath` (`external_drivers`;
-  the register script edits it with a `.bak`, `--remove` undoes it; SteamVR must be closed). vrserver runs directly
-  in the snap (vrenv.sh sets `LD_LIBRARY_PATH`), not in the sniper container. The project folder under ~/Documents
-  is readable from the snap. First start after an install: vrmonitor restarts SteamVR once (normal).
+- **SteamVR needs the native Steam package, not the snap** (2026-12-21): in the Steam snap the compositor fails
+  (`CHmdWindowSDL: Couldn't create wayland display`, popup "Failed to connect to window manager (497)"); Valve: the
+  snap/flatpak break DRM leasing. The user switched to Valve's `steam.deb` (`steam-launcher`, udev rules
+  `60-steam-vr.rules`); the snap was removed. With native Steam on **GNOME 50 Wayland + AMD RX 6900 XT** direct mode
+  works (`Acquired drm display!`, 120 Hz). Paths: SteamVR `~/.local/share/Steam/steamapps/common/SteamVR`, logs
+  `~/.local/share/Steam/logs/` (`vrserver.txt`: driver lines prefixed `oxr_camera:` / `[oxr_camera]`;
+  `vrcompositor.txt` for display), registry `~/.config/openvr/openvrpaths.vrpath` (the register script handles
+  native and snap registries; SteamVR must be closed). **First-run setup** wants sudo for
+  `setcap CAP_SYS_NICE=eip …/bin/linux64/vrcompositor-launcher`, but its zenity prompt fails (missing GTK2) and it logs
+  "user declined superuser request": run that setcap by hand. Read poses headless: `cd …/SteamVR/bin/linux64 &&
+  LD_LIBRARY_PATH=$PWD ./vrcmd --pollposes` (CSV: index, x, y, z, rotation; works while vrserver runs).
+- **Index USB trouble:** the headset's USB HID parts dropped out several times (`Lighthouse IMU HID device error`,
+  then lighthouse "Unable to read device config … Rejecting it" and a watchdog abort = error 301); after a power cycle
+  the port gave `device descriptor read … error -110`. **A PC reboot fixed it.** Not related to our driver.
+- **Driver poses are in SteamVR's raw tracking space**, not the room-setup (standing) space: a fixed y = 1.1 floated
+  far above the user's head (raw origin is set by the base stations). Place controllers relative to the HMD's raw
+  pose (`GetRawTrackedDevicePoses`), which is in the same space.
 - **"3D Camera: eTronVideo" is the Valve Index headset's front camera** (USB 28de:2400), not a separate camera.
 - **Index HMD standby:** lying still, the headset enters standby; once its USB HID devices then errored and SteamVR
   showed it "off" until woken/restarted. Not related to our driver.
