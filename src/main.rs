@@ -7,6 +7,7 @@ mod mapping;
 mod motion;
 mod pose;
 mod profile;
+mod quat;
 mod settings;
 mod signals;
 mod smoothing;
@@ -71,6 +72,8 @@ struct App {
     body_height: f32,
     /// Scale of the hands' sideways distance in VR (1.0 = as measured).
     vr_width_scale: f32,
+    /// Assumed camera delay for VR prediction, milliseconds.
+    vr_prediction_ms: f32,
     /// "Face camera" was clicked; handed to the worker once.
     vr_calibrate: bool,
     /// Active body → controller mapping (sent to the worker on camera start
@@ -168,6 +171,7 @@ impl App {
             vr_enabled: false,
             body_height: settings::load_body_height().unwrap_or(1.75),
             vr_width_scale: settings::load_vr_width_scale().unwrap_or(1.0),
+            vr_prediction_ms: settings::load_vr_prediction_ms().unwrap_or(50.0),
             vr_calibrate: false,
             bindings: default_bindings(),
             profiles: profile::list(),
@@ -463,6 +467,7 @@ impl App {
             s.vr_enabled = self.vr_enabled;
             s.body_height = self.body_height;
             s.vr_width_scale = self.vr_width_scale;
+            s.vr_prediction_ms = self.vr_prediction_ms;
             s.vr_calibrate |= std::mem::take(&mut self.vr_calibrate);
             s.latest.take()
         }) else {
@@ -583,6 +588,23 @@ impl eframe::App for App {
                     if width.changed() {
                         self.vr_width_scale = percent / 100.0;
                         settings::save_vr_width_scale(self.vr_width_scale);
+                    }
+                    ui.label("Prediction");
+                    let prediction = ui
+                        .add(
+                            egui::DragValue::new(&mut self.vr_prediction_ms)
+                                .speed(1.0)
+                                .range(0.0..=200.0)
+                                .fixed_decimals(0)
+                                .suffix(" ms"),
+                        )
+                        .on_hover_text(
+                            "Delay inside the camera before the app gets the image. SteamVR \
+                             moves the hands ahead by this plus the processing time: raise \
+                             it if the hands lag, lower it if they overshoot when you stop",
+                        );
+                    if prediction.changed() {
+                        settings::save_vr_prediction_ms(self.vr_prediction_ms);
                     }
                     if ui
                         .button("Calibrate")

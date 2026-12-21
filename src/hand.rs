@@ -21,6 +21,7 @@ use ort::{environment::Environment, session::Session, value::TensorRef};
 use crate::angles::Side;
 use crate::debug_dump::DumpDir;
 use crate::pose::{Joint, MIN_SCORE, Pose, PoseConfig};
+use crate::quat;
 
 pub const MODEL_PATH: &str = "models/hand-landmark.onnx";
 const INPUT_SIZE: usize = 224;
@@ -280,6 +281,27 @@ impl Hand {
             .map(|&t| dist(wrist, self.landmarks[t]))
             .sum();
         Some(tips / FINGER_TIPS.len() as f32 / palm)
+    }
+
+    /// The palm's rotation ([`quat::palm_frame`]) in the body frame with
+    /// OpenVR axes: x = the person's right, y = up, z = backward (away from
+    /// the camera). The world landmarks are in the crop's axes (x right,
+    /// y down, z away from the camera); the crop is the frame turned so the
+    /// fingers point up, which is undone here. None for a degenerate hand.
+    pub fn palm_rotation(&self) -> Option<quat::Quat> {
+        use landmark::*;
+        let up = self.roi.up;
+        let right = (-up.1, up.0); // crop x in the frame, see `HandRoi::to_frame`
+        let to_body = |w: [f32; 3]| {
+            let frame_x = w[0] * right.0 - w[1] * up.0;
+            let frame_y = w[0] * right.1 - w[1] * up.1;
+            // The camera faces the person: their right is the image's left,
+            // up is image-up, backward is away from the camera.
+            [-frame_x, -frame_y, w[2]]
+        };
+        let p = |i: usize| to_body(self.world[i]);
+        let frame = quat::palm_frame(p(WRIST), p(INDEX_MCP), p(MIDDLE_MCP), p(PINKY_MCP))?;
+        Some(quat::from_columns(frame))
     }
 
     /// How bent each finger is, 0 (straight) .. 1 (fist), thumb first. From
@@ -550,6 +572,33 @@ mod tests {
             }
         }
         h
+    }
+
+    /// A flat right hand as the model sees it in an upright crop: palm toward
+    /// the camera, fingers up (crop -y), index knuckle on the image's right.
+    fn flat_right_hand(up: (f32, f32)) -> Hand {
+        let mut h = hand(0.0);
+        h.roi.up = up;
+        h.world[landmark::WRIST] = [0.0, 0.0, 0.0];
+        h.world[landmark::INDEX_MCP] = [0.02, -0.08, 0.0];
+        h.world[landmark::MIDDLE_MCP] = [0.0, -0.09, 0.0];
+        h.world[landmark::PINKY_MCP] = [-0.03, -0.07, 0.0];
+        h
+    }
+
+    #[test]
+    fn palm_rotation_is_in_the_body_frame() {
+        let close = |a: [f32; 3], b: [f32; 3]| a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-4);
+        // Upright crop: fingers up, and for a right hand z points out of the
+        // palm, toward the camera = forward = -z.
+        let q = flat_right_hand((0.0, -1.0)).palm_rotation().unwrap();
+        assert!(close(quat::rotate(q, [0.0, 1.0, 0.0]), [0.0, 1.0, 0.0]));
+        assert!(close(quat::rotate(q, [0.0, 0.0, 1.0]), [0.0, 0.0, -1.0]));
+        // The forearm points to the image's right (crop turned): the fingers
+        // point to the image's right = the person's left (-x).
+        let q = flat_right_hand((1.0, 0.0)).palm_rotation().unwrap();
+        assert!(close(quat::rotate(q, [0.0, 1.0, 0.0]), [-1.0, 0.0, 0.0]));
+        assert!(close(quat::rotate(q, [0.0, 0.0, 1.0]), [0.0, 0.0, -1.0]));
     }
 
     #[test]

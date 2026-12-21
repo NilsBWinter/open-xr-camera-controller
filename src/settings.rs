@@ -10,6 +10,7 @@ const LAST_CAMERA_FILE: &str = "last-camera";
 const LAST_PROFILE_FILE: &str = "last-profile";
 const BODY_HEIGHT_FILE: &str = "body-height";
 const VR_WIDTH_SCALE_FILE: &str = "vr-width-scale";
+const VR_PREDICTION_FILE: &str = "vr-prediction-ms";
 
 pub fn config_dir() -> Option<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
@@ -62,6 +63,15 @@ pub fn load_vr_width_scale() -> Option<f32> {
 
 pub fn save_vr_width_scale(scale: f32) {
     save(VR_WIDTH_SCALE_FILE, &format!("{scale:.2}"));
+}
+
+/// Assumed camera delay in milliseconds for VR prediction, if saved.
+pub fn load_vr_prediction_ms() -> Option<f32> {
+    load(VR_PREDICTION_FILE)?.parse().ok()
+}
+
+pub fn save_vr_prediction_ms(ms: f32) {
+    save(VR_PREDICTION_FILE, &format!("{ms:.0}"));
 }
 
 /// Name of the mapping profile used last, if one was saved.
