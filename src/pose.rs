@@ -120,7 +120,7 @@ impl PoseEstimator {
             "pose model not found at {} (run scripts/download-models.sh)",
             path.display()
         );
-        let env = ort::init().with_name("open-xr-camera-controller").build()?;
+        let env = ort_init()?.with_name("open-xr-camera-controller").build()?;
         // Builder errors carry the (non-Send) builder; keep just the message.
         let opt = |e: ort::Error<_>| anyhow::anyhow!("{e}");
         let session = Session::builder(&env)?
@@ -229,6 +229,38 @@ impl Letterbox {
             }
         }
     }
+}
+
+/// A file of the app (`models/…`): in the working folder, else next to
+/// the program (on Windows the program may be started from elsewhere).
+pub fn find_file(relative: &str) -> std::path::PathBuf {
+    let here = std::path::PathBuf::from(relative);
+    if here.exists() {
+        return here;
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join(relative)))
+        .filter(|p| p.exists())
+        .unwrap_or(here)
+}
+
+/// Starts ONNX Runtime. On Windows it is loaded from `onnxruntime.dll`
+/// next to the program: Windows 11 has an older one in System32.
+#[cfg(windows)]
+fn ort_init() -> Result<ort::environment::EnvironmentBuilder> {
+    let dll = std::env::current_exe()?.with_file_name("onnxruntime.dll");
+    ensure!(
+        dll.exists(),
+        "{} not found: put onnxruntime.dll (ONNX Runtime 1.31, Windows x64) next to the program",
+        dll.display()
+    );
+    ort::init_from(&dll).with_context(|| format!("loading {}", dll.display()))
+}
+
+#[cfg(not(windows))]
+fn ort_init() -> Result<ort::environment::EnvironmentBuilder> {
+    Ok(ort::init())
 }
 
 #[cfg(test)]
