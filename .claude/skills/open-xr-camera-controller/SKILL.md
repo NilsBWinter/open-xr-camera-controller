@@ -62,7 +62,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   **that feature branch only** (`--force-with-lease`).
 - `Cargo.lock` is committed (this is a binary crate).
 - **Release packages (user request 2026-12-30):** `.github/workflows/release.yml` builds
-  `scripts/package-linux.sh` (ubuntu-22.04, tar.gz) and `scripts/package-windows.ps1` (windows-latest,
+  `scripts/package-linux.sh` (ubuntu-24.04, tar.gz; not 22.04: ort's prebuilt ONNX Runtime needs glibc 2.38) and `scripts/package-windows.ps1` (windows-latest,
   MSVC, zip); pushing a `vX.Y.Z` tag attaches both to a new GitHub release (`gh release create
   --generate-notes`). Pull requests and manual runs only keep them as workflow artifacts. Packages
   contain the app, the driver folder `oxr_camera/`, the models, the registration script and licenses.

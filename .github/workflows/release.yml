@@ -16,8 +16,8 @@ permissions:
 
 jobs:
   linux:
-    # Older glibc than a current desktop: the binary runs on more systems.
-    runs-on: ubuntu-22.04
+    # 24.04 (glibc 2.39): the prebuilt ONNX Runtime from ort needs glibc 2.38 and GCC 13's libstdc++.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install build tools

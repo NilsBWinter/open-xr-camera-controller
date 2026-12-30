@@ -43,7 +43,7 @@ if (-not (Test-Path $ortCache)) {
     New-Item -ItemType Directory -Force (Split-Path $ortCache) | Out-Null
     Invoke-WebRequest "https://github.com/microsoft/onnxruntime/releases/download/v$ortVersion/$ortZip" -OutFile $ortCache
 }
-if ((Get-FileHash $ortCache -Algorithm SHA256).Hash -ne $ortSha256) { throw "$ortZip: wrong checksum" }
+if ((Get-FileHash $ortCache -Algorithm SHA256).Hash -ne $ortSha256) { throw "${ortZip}: wrong checksum" }
 $ortDir = "target\download\onnxruntime-win-x64-$ortVersion"
 if (-not (Test-Path $ortDir)) { Expand-Archive $ortCache -DestinationPath 'target\download' }
 
