@@ -29,21 +29,22 @@ impl Default for SmoothingConfig {
 }
 
 /// Cutoff for the speed estimate itself, as recommended by the paper.
-const D_CUTOFF: f32 = 1.0;
+pub const D_CUTOFF: f32 = 1.0;
 
-fn alpha(cutoff: f32, dt: f32) -> f32 {
+/// Share of the new value for a low-pass with `cutoff` Hz at time step `dt`.
+pub fn alpha(cutoff: f32, dt: f32) -> f32 {
     let tau = 1.0 / (TAU * cutoff);
     1.0 / (1.0 + tau / dt)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct OneEuro {
+pub struct OneEuro {
     /// (filtered value, filtered speed, last raw value), once initialized.
     state: Option<(f32, f32, f32)>,
 }
 
 impl OneEuro {
-    fn filter(&mut self, x: f32, dt: f32, cfg: SmoothingConfig) -> f32 {
+    pub fn filter(&mut self, x: f32, dt: f32, cfg: SmoothingConfig) -> f32 {
         let Some((prev, prev_speed, prev_raw)) = self.state else {
             self.state = Some((x, 0.0, x));
             return x;
@@ -56,7 +57,7 @@ impl OneEuro {
         value
     }
 
-    fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.state = None;
     }
 }

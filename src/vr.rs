@@ -28,11 +28,12 @@ use crate::mapping::{Binding, ControlState, Target};
 use crate::pose::{Joint, Keypoint, MIN_SCORE, Pose};
 use crate::quat::{self, Quat};
 use crate::signals::body_unit;
+use crate::smoothing::{self, OneEuro, SmoothingConfig};
 
 /// Must match `vr-driver/src/driver.cpp`.
 pub const PORT: u16 = 41700;
 const MAGIC: &[u8; 4] = b"OXRC";
-const VERSION: u8 = 5;
+const VERSION: u8 = 6;
 const FLAG_CALIBRATE_FACING: u8 = 1;
 
 /// Torso length (shoulder center to hip center) per body height. Average
@@ -140,9 +141,32 @@ pub fn vr_inputs(bindings: &[Binding], controls: &[ControlState]) -> [VrInputs; 
     }
     out
 }
-/// Smoothing of the rotation (0..1, share of the newest value). Finger
-/// curls come smoothed from the hand tracker.
-const ROTATION_SMOOTHING: f32 = 0.5;
+/// VR smoothing (One Euro filters on the hand positions and palm
+/// rotations, after the pose's own keypoint filter): the "VR smoothing"
+/// setting 0..1 sets the cutoff when still, from `MAX_CUTOFF` (0, lively)
+/// down to `MAX_CUTOFF / 10` (1, calm). Finger curls come smoothed from the
+/// hand tracker. Before (fixed blend 0.5) the palms jittered ~10°/frame
+/// (median raw turn 300°/s with hands at rest, log 2026-12-30), and the
+/// prediction amplified the jitter of both: "very nervous".
+const MAX_CUTOFF: f32 = 3.0;
+/// 75 % felt best in the game: calm at rest, still quick enough (user test 2026-12-30).
+pub const DEFAULT_SMOOTHING: f32 = 0.75;
+/// How fast the cutoff opens with speed: per m/s for positions, per rad/s
+/// for rotations.
+const POSITION_BETA: f32 = 3.0;
+const ROTATION_BETA: f32 = 0.5;
+/// Soft dead zone of the angular velocity (rad/s, ~30°/s): slower turns
+/// predict nothing, faster ones less this much. The palm rotation jitters
+/// by a few degrees per frame, and SteamVR multiplies the angular velocity
+/// by the prediction time (~0.1 s), which would make resting hands shake.
+/// 0.5 made the hands flip around wildly in a game (2026-12-30).
+const ANGULAR_DEADZONE: f32 = 1.0;
+/// Faster turns are capped (rad/s, ~340°/s): a fast wrist flip, and the
+/// prediction stays within ~35° at 0.1 s.
+const MAX_ANGULAR: f32 = 6.0;
+/// A rotation that jumps more than this (radians, ~40°) in one frame is a
+/// misread of the hand model, not motion: no prediction from it.
+const MAX_TURN_PER_FRAME: f32 = 0.7;
 
 /// Turns poses into hand positions; measures the arm lengths in a T-pose
 /// calibration. Keep one per person.
@@ -436,6 +460,87 @@ fn depth(length: f32, seen: f32) -> f32 {
         .sqrt()
 }
 
+/// A wrist moving faster than this in the image (body units per second) is
+/// the pose model's mistake, not the person: a hand reaches ~5 m/s, ~10
+/// u/s. The raw wrists in the log of 2026-12-30 moved > 100 u/s in 1 % of
+/// the frames ("hands swap or jump when close to each other").
+const MAX_WRIST_SPEED: f32 = 15.0;
+/// A wrist that stays where it jumped to is believed after this long
+/// (seconds); shorter than `POSITION_HOLD`, so the VR hand doesn't blink.
+const JUMP_TRUST: f32 = 0.3;
+/// Swapped wrists: pairing each wrist with the other side's last position
+/// fits at least this much better than the direct pairing...
+const SWAP_FACTOR: f32 = 0.5;
+/// ...and the direct pairing moved at least this far (body units).
+const SWAP_MIN: f32 = 0.15;
+/// Both wrists suddenly within this distance (body units) of each other,
+/// from more than twice as far: the pose model put both on one hand.
+const COLLAPSE: f32 = 0.15;
+
+/// Keeps each wrist on its own track from frame to frame before the hands
+/// are placed: the pose model swaps the wrists or moves one onto the other
+/// hand when the hands are close. Swaps are undone; a wrist that jumps is
+/// dropped for the frame (the sender then holds the VR hand) until it stays
+/// there for `JUMP_TRUST`.
+#[derive(Default)]
+pub struct WristGuard {
+    /// Last accepted wrist per side, body units from the shoulder center.
+    last: [Option<(f32, f32)>; 2],
+    /// How long each side's wrist has been dropped, seconds.
+    dropped_for: [f32; 2],
+}
+
+const WRISTS: [Joint; 2] = [Joint::LeftWrist, Joint::RightWrist];
+
+impl WristGuard {
+    /// `pose` with the wrists checked: swapped back, or a jumped one given
+    /// score 0.
+    pub fn check(&mut self, pose: &Pose, dt: f32) -> Pose {
+        let mut out = pose.clone();
+        let (l, r) = (
+            pose.joint(Joint::LeftShoulder),
+            pose.joint(Joint::RightShoulder),
+        );
+        let unit = body_unit(pose).filter(|_| l.score >= MIN_SCORE && r.score >= MIN_SCORE);
+        let Some(unit) = unit else {
+            self.last = [None; 2];
+            return out;
+        };
+        let center = ((l.x + r.x) / 2.0, (l.y + r.y) / 2.0);
+        let at = |k: Keypoint| {
+            (k.score >= MIN_SCORE).then(|| ((k.x - center.0) / unit, (k.y - center.1) / unit))
+        };
+        let gap = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1);
+        let mut now = WRISTS.map(|j| at(pose.joint(j)));
+        let mut jumped = [false; 2];
+        if let ([Some(a), Some(b)], [Some(la), Some(lb)]) = (now, self.last) {
+            let direct = gap(a, la) + gap(b, lb);
+            let crossed = gap(a, lb) + gap(b, la);
+            if direct >= SWAP_MIN && crossed < direct * SWAP_FACTOR {
+                now.swap(0, 1);
+                out.keypoints.swap(WRISTS[0] as usize, WRISTS[1] as usize);
+            } else if gap(a, b) < COLLAPSE && gap(la, lb) > 2.0 * COLLAPSE {
+                // The one that moved further is on the wrong hand.
+                jumped[usize::from(gap(b, lb) > gap(a, la))] = true;
+            }
+        }
+        for i in 0..2 {
+            let fast = match (now[i], self.last[i]) {
+                (Some(p), Some(last)) => dt > 0.0 && gap(p, last) / dt > MAX_WRIST_SPEED,
+                _ => false,
+            };
+            if (fast || jumped[i]) && self.dropped_for[i] < JUMP_TRUST {
+                self.dropped_for[i] += dt;
+                out.keypoints[WRISTS[i] as usize].score = 0.0;
+            } else {
+                self.last[i] = now[i];
+                self.dropped_for[i] = 0.0;
+            }
+        }
+        out
+    }
+}
+
 /// Sends hand positions to the driver.
 pub struct VrSender {
     socket: UdpSocket,
@@ -447,12 +552,34 @@ pub struct VrSender {
     seen: HandPositions,
     missing_for: [f32; 2],
     velocity: [[f32; 3]; 2],
+    /// The smoothed palm rotation of the previous frame, if measured then,
+    /// and the palm's angular velocity (rad/s, body frame, OpenVR axes).
+    last_rotation: [Option<Quat>; 2],
+    angular: [[f32; 3]; 2],
+    /// Per hand: the One Euro filters of the position (x, y, z) and the
+    /// rotation filter's averaged turn (rad/s, the residual toward the
+    /// measurement; jitter averages out, a real turn doesn't).
+    position_filters: [[OneEuro; 3]; 2],
+    turn: [[f32; 3]; 2],
+    /// The "VR smoothing" setting, 0 (lively) .. 1 (calm).
+    pub smoothing: f32,
     /// Smoothed hand shapes; None until a hand was seen. The rotation
     /// stays None until one could be built.
     shapes: HandShapes,
 }
 
 impl VrSender {
+    /// The angular speed sent per hand (left, right), in degrees/s, for the
+    /// signal log.
+    pub fn angular_speeds(&self) -> [f32; 2] {
+        self.angular.map(|w| speed(w).to_degrees())
+    }
+
+    /// The filters' cutoff (Hz) when still, from the setting.
+    fn min_cutoff(&self) -> f32 {
+        MAX_CUTOFF * 0.1f32.powf(self.smoothing.clamp(0.0, 1.0))
+    }
+
     pub fn new() -> Result<Self> {
         let socket = UdpSocket::bind("127.0.0.1:0").context("opening a UDP socket")?;
         socket
@@ -466,6 +593,11 @@ impl VrSender {
             seen: [None; 2],
             missing_for: [0.0; 2],
             velocity: [[0.0; 3]; 2],
+            last_rotation: [None; 2],
+            angular: [[0.0; 3]; 2],
+            position_filters: Default::default(),
+            turn: [[0.0; 3]; 2],
+            smoothing: DEFAULT_SMOOTHING,
             shapes: [None; 2],
         })
     }
@@ -487,22 +619,63 @@ impl VrSender {
         latency: f32,
     ) -> Result<()> {
         let mut fresh = [false; 2];
+        let min_cutoff = self.min_cutoff();
         for i in 0..2 {
+            let mut rotation = None; // this frame's smoothed rotation, if measured
+            let mut glitch = false;
             if let Some(new) = shapes[i] {
                 fresh[i] = true;
                 let smoothed = self.shapes[i].get_or_insert(new);
                 smoothed.curls = new.curls;
+                if let (Some(old), Some(new)) = (smoothed.rotation, new.rotation) {
+                    glitch = speed(quat::angular_velocity(old, new, 1.0)) > MAX_TURN_PER_FRAME;
+                }
                 smoothed.rotation = match (smoothed.rotation, new.rotation) {
-                    (Some(old), Some(new)) => Some(quat::nlerp(old, new, ROTATION_SMOOTHING)),
+                    (Some(old), Some(new)) if dt > 0.0 => {
+                        let turn = &mut self.turn[i];
+                        let residual = quat::angular_velocity(old, new, dt);
+                        let a = smoothing::alpha(smoothing::D_CUTOFF, dt);
+                        for k in 0..3 {
+                            turn[k] += a * (residual[k] - turn[k]);
+                        }
+                        let cutoff = min_cutoff + ROTATION_BETA * speed(*turn);
+                        Some(quat::nlerp(old, new, smoothing::alpha(cutoff, dt)))
+                    }
                     (old, new) => new.or(old),
                 };
+                rotation = smoothed.rotation.filter(|_| new.rotation.is_some());
             }
+            // Only between two measured rotations, like the velocity.
+            self.angular[i] = match (self.last_rotation[i], rotation) {
+                (Some(before), Some(now)) if dt > 0.0 => {
+                    if glitch {
+                        [0.0; 3]
+                    } else {
+                        let sample = soft_deadzone(quat::angular_velocity(before, now, dt));
+                        let mut w = self.angular[i];
+                        for k in 0..3 {
+                            w[k] += (sample[k] - w[k]) * VELOCITY_SMOOTHING;
+                        }
+                        w
+                    }
+                }
+                _ => [0.0; 3],
+            };
+            self.last_rotation[i] = rotation;
         }
         // Bridge short dropouts with the last measured position.
         let mut hands = hands;
         let mut measured = [false; 2];
+        let cfg = SmoothingConfig {
+            min_cutoff: self.min_cutoff(),
+            beta: POSITION_BETA,
+        };
         for i in 0..2 {
             if let Some(p) = hands[i] {
+                let filters = &mut self.position_filters[i];
+                let p: [f32; 3] =
+                    std::array::from_fn(|k| filters[k].filter(p[k], dt.max(1e-3), cfg));
+                hands[i] = Some(p);
                 measured[i] = true;
                 self.seen[i] = Some(p);
                 self.missing_for[i] = 0.0;
@@ -510,6 +683,9 @@ impl VrSender {
                 self.missing_for[i] += dt;
                 if self.missing_for[i] <= POSITION_HOLD {
                     hands[i] = self.seen[i];
+                } else {
+                    // Lost: start the filter afresh where it reappears.
+                    self.position_filters[i].iter_mut().for_each(OneEuro::reset);
                 }
             }
         }
@@ -541,6 +717,7 @@ impl VrSender {
             &self.velocity,
             &shapes,
             &inputs,
+            &self.angular,
         );
         // Nobody listening (SteamVR closed) is fine for UDP on localhost,
         // except that Linux may report the refusal on the next send.
@@ -553,6 +730,8 @@ impl VrSender {
 }
 
 /// The wire format: little-endian, packed (see `Packet` in driver.cpp).
+/// One argument per wire field.
+#[allow(clippy::too_many_arguments)]
 fn encode(
     seq: u32,
     flags: u8,
@@ -561,6 +740,7 @@ fn encode(
     velocity: &[[f32; 3]; 2],
     shapes: &HandShapes,
     inputs: &[VrInputs; 2],
+    angular: &[[f32; 3]; 2],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(PACKET_SIZE);
     out.extend_from_slice(MAGIC);
@@ -569,7 +749,13 @@ fn encode(
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&seq.to_le_bytes());
     out.extend_from_slice(&latency.to_le_bytes());
-    for (((hand, vel), shape), input) in hands.iter().zip(velocity).zip(shapes).zip(inputs) {
+    let per_hand = hands
+        .iter()
+        .zip(velocity)
+        .zip(shapes)
+        .zip(inputs)
+        .zip(angular);
+    for ((((hand, vel), shape), input), angular) in per_hand {
         let rotation = shape.and_then(|s| s.rotation);
         out.push(hand.is_some() as u8);
         out.push(shape.is_some() as u8);
@@ -585,6 +771,7 @@ fn encode(
             .chain(&curls)
             .chain(&rotation)
             .chain(&analog)
+            .chain(angular)
         {
             out.extend_from_slice(&v.to_le_bytes());
         }
@@ -594,8 +781,24 @@ fn encode(
 
 /// Header 16 bytes (magic, version, flags, reserved, seq, latency); per hand:
 /// 3 flag bytes, buttons, position, velocity, 5 curls, rotation quaternion
-/// (w, x, y, z), trigger, grip, stick x, stick y.
-const PACKET_SIZE: usize = 16 + 2 * 80;
+/// (w, x, y, z), trigger, grip, stick x, stick y, angular velocity.
+const PACKET_SIZE: usize = 16 + 2 * 92;
+
+/// The length of an angular velocity (rad/s).
+fn speed(w: [f32; 3]) -> f32 {
+    (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt()
+}
+
+/// `w` shortened by [`ANGULAR_DEADZONE`] and capped at [`MAX_ANGULAR`], 0
+/// when slower than the dead zone.
+fn soft_deadzone(w: [f32; 3]) -> [f32; 3] {
+    let s = speed(w);
+    if s <= ANGULAR_DEADZONE {
+        return [0.0; 3];
+    }
+    let target = (s - ANGULAR_DEADZONE).min(MAX_ANGULAR);
+    w.map(|v| v * target / s)
+}
 
 #[cfg(test)]
 mod tests {
@@ -633,6 +836,7 @@ mod tests {
                     buttons: BUTTON_A | BUTTON_STICK,
                 },
             ],
+            &[[0.0; 3], [-0.5, 1.5, 2.5]],
         );
         assert_eq!(p.len(), PACKET_SIZE);
         assert_eq!(&p[..4], b"OXRC");
@@ -640,7 +844,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 7);
         assert_eq!(f32::from_le_bytes(p[12..16].try_into().unwrap()), 0.08);
         assert_eq!(&p[16..20], [0, 0, 0, 0], "left missing, no buttons");
-        let right = 16 + 80;
+        let right = 16 + 92;
         assert_eq!(&p[right..right + 3], [1, 1, 1], "right valid");
         assert_eq!(p[right + 3], BUTTON_A | BUTTON_STICK);
         let f = |at: usize| f32::from_le_bytes(p[at..at + 4].try_into().unwrap());
@@ -650,6 +854,163 @@ mod tests {
         assert_eq!(floats(right + 28, 5), [0.1, 0.2, 0.3, 0.4, 0.5]);
         assert_eq!(floats(right + 48, 4), [0.5, 0.5, -0.5, 0.5]);
         assert_eq!(floats(right + 64, 4), [0.25, 0.75, -1.0, 0.5]);
+        assert_eq!(floats(right + 80, 3), [-0.5, 1.5, 2.5]);
+    }
+
+    #[test]
+    fn wrists_stay_on_their_own_track() {
+        // `standing`: shoulder center (300, 100), body unit 100 px.
+        let dt = 1.0 / 30.0;
+        let wrists = |l: (f32, f32), r: (f32, f32)| {
+            let mut p = standing();
+            set(&mut p, Joint::LeftWrist, l.0, l.1);
+            set(&mut p, Joint::RightWrist, r.0, r.1);
+            p
+        };
+        let seen = |p: &Pose| {
+            WRISTS
+                .map(|j| p.joint(j))
+                .map(|k| (k.score > 0.0).then_some(k.x))
+        };
+        let mut g = WristGuard::default();
+        assert_eq!(
+            seen(&g.check(&wrists((345.0, 200.0), (255.0, 200.0)), dt)),
+            [Some(345.0), Some(255.0)]
+        );
+        // Normal movement (6 u/s) passes.
+        let p = g.check(&wrists((345.0, 200.0), (275.0, 180.0)), dt);
+        assert_eq!(seen(&p), [Some(345.0), Some(275.0)]);
+        // The pose model swaps them: undone.
+        let p = g.check(&wrists((275.0, 180.0), (345.0, 200.0)), dt);
+        assert_eq!(seen(&p), [Some(345.0), Some(275.0)]);
+        // One jumps a body unit in a frame: dropped, until it stays there.
+        let jumped = wrists((345.0, 200.0), (275.0, 80.0));
+        assert_eq!(seen(&g.check(&jumped, dt)), [Some(345.0), None]);
+        for _ in 0..12 {
+            g.check(&jumped, dt);
+        }
+        assert_eq!(
+            seen(&g.check(&jumped, dt)),
+            [Some(345.0), Some(275.0)],
+            "believed after a while"
+        );
+
+        // Hands 0.4 apart; the left wrist lands on the right hand.
+        let mut g = WristGuard::default();
+        g.check(&wrists((320.0, 150.0), (280.0, 150.0)), dt);
+        let p = g.check(&wrists((286.0, 150.0), (280.0, 150.0)), dt);
+        assert_eq!(seen(&p), [None, Some(280.0)]);
+        // Hands brought together slowly stay both.
+        let mut g = WristGuard::default();
+        for k in 0..20 {
+            let x = 320.0 - 1.5 * k as f32;
+            assert_eq!(
+                seen(&g.check(&wrists((x, 150.0), (280.0, 150.0)), dt)),
+                [Some(x), Some(280.0)]
+            );
+        }
+    }
+
+    #[test]
+    fn rotation_jitter_is_calmed_but_turns_get_through() {
+        let about_y = |deg: f32| {
+            let h = deg.to_radians() / 2.0;
+            Some([h.cos(), 0.0, h.sin(), 0.0])
+        };
+        let shape = |rotation| {
+            [
+                None,
+                Some(HandShape {
+                    curls: [0.0; 5],
+                    rotation,
+                }),
+            ]
+        };
+        let angle = |v: &VrSender| {
+            let q = v.shapes[1].unwrap().rotation.unwrap();
+            2.0 * q[2].atan2(q[0]).to_degrees()
+        };
+        let dt = 1.0 / 30.0;
+        let mut v = VrSender::new().unwrap();
+        // At rest, jittering ±5° every frame.
+        let mut seen: Vec<f32> = Vec::new();
+        for k in 0..90 {
+            let jitter = if k % 2 == 0 { 5.0 } else { -5.0 };
+            v.send([None; 2], shape(about_y(jitter)), NO_INPUTS, false, dt, 0.0)
+                .unwrap();
+            if k >= 60 {
+                seen.push(angle(&v));
+            }
+        }
+        let spread = seen.iter().cloned().fold(f32::MIN, f32::max)
+            - seen.iter().cloned().fold(f32::MAX, f32::min);
+        assert!(spread < 3.0, "jitter spread {spread}° of 10°");
+        // A 90° turn within 0.5 s: after another 0.25 s most of it is there.
+        for k in 1..=23 {
+            let deg = (90.0 * k as f32 / 15.0).min(90.0);
+            v.send([None; 2], shape(about_y(deg)), NO_INPUTS, false, dt, 0.0)
+                .unwrap();
+        }
+        assert!(angle(&v) > 75.0, "{}°", angle(&v));
+    }
+
+    #[test]
+    fn a_turning_palm_sends_its_angular_velocity() {
+        let mut v = VrSender::new().unwrap();
+        let about_y = |deg: f32| {
+            let h = deg.to_radians() / 2.0;
+            Some([h.cos(), 0.0, h.sin(), 0.0])
+        };
+        let shape = |rotation| {
+            let s = Some(HandShape {
+                curls: [0.0; 5],
+                rotation,
+            });
+            [None, s]
+        };
+        let dt = 1.0 / 30.0;
+        for k in 0..60 {
+            // 180°/s about y.
+            let shapes = shape(about_y(6.0 * k as f32));
+            v.send([None; 2], shapes, NO_INPUTS, false, dt, 0.0)
+                .unwrap();
+        }
+        let w = v.angular[1];
+        let expected = std::f32::consts::PI - ANGULAR_DEADZONE;
+        assert!(
+            w[0].abs() < 1e-3 && (w[1] - expected).abs() < 0.02 && w[2].abs() < 1e-3,
+            "{w:?}"
+        );
+        // A resting palm, jittering by 0.5° per frame, predicts nothing.
+        for k in 0..60 {
+            let shapes = shape(about_y(if k % 2 == 0 { 0.0 } else { 0.5 }));
+            v.send([None; 2], shapes, NO_INPUTS, false, dt, 0.0)
+                .unwrap();
+        }
+        assert!(
+            v.angular[1].iter().all(|w| w.abs() < 1e-3),
+            "{:?}",
+            v.angular[1]
+        );
+        // A 60° jump in one frame is a misread: no prediction from it.
+        v.send([None; 2], shape(about_y(60.0)), NO_INPUTS, false, dt, 0.0)
+            .unwrap();
+        assert_eq!(v.angular[1], [0.0; 3]);
+        // Very fast turns are capped.
+        for k in 0..60 {
+            let shapes = shape(about_y(60.0 + 20.0 * k as f32)); // 600°/s
+            v.send([None; 2], shapes, NO_INPUTS, false, dt, 0.0)
+                .unwrap();
+        }
+        assert!(
+            (speed(v.angular[1]) - MAX_ANGULAR).abs() < 0.02,
+            "{:?}",
+            v.angular[1]
+        );
+        // A frame without the rotation stops it.
+        v.send([None; 2], shape(None), NO_INPUTS, false, dt, 0.0)
+            .unwrap();
+        assert_eq!(v.angular[1], [0.0; 3]);
     }
 
     #[test]
@@ -769,7 +1130,11 @@ mod tests {
     #[test]
     fn calibration_measures_the_arms_in_a_t_pose() {
         let mut placer = HandPlacer::default();
-        assert_eq!(placer.calibrate(Some(&t_pose()), 0.1, None), None, "not started");
+        assert_eq!(
+            placer.calibrate(Some(&t_pose()), 0.1, None),
+            None,
+            "not started"
+        );
         placer.start_calibration();
         // Countdown: a T-pose now doesn't count yet.
         let first = placer.calibrate(Some(&standing()), 0.1, None);
@@ -795,7 +1160,11 @@ mod tests {
             assert!((placer.arms[side][0] - 0.55).abs() < 1e-4);
             assert!((placer.arms[side][1] - 0.5).abs() < 1e-4);
         }
-        assert_eq!(placer.calibrate(Some(&t_pose()), 0.1, None), None, "finished");
+        assert_eq!(
+            placer.calibrate(Some(&t_pose()), 0.1, None),
+            None,
+            "finished"
+        );
     }
 
     #[test]
@@ -804,14 +1173,23 @@ mod tests {
         placer.start_calibration();
         for _ in 0..100 {
             let e = placer.calibrate(Some(&t_pose()), 0.1, Some("step back"));
-            assert_eq!(e, Some(CalibrationEvent::Progress("Calibration: step back".into())));
+            assert_eq!(
+                e,
+                Some(CalibrationEvent::Progress("Calibration: step back".into()))
+            );
         }
         // Ready: the countdown starts only now.
         let e = placer.calibrate(Some(&t_pose()), 0.1, None);
-        assert!(matches!(&e, Some(CalibrationEvent::Progress(m)) if m.contains("in 3 s")), "{e:?}");
+        assert!(
+            matches!(&e, Some(CalibrationEvent::Progress(m)) if m.contains("in 3 s")),
+            "{e:?}"
+        );
         // Later hints (moving into the T-pose) don't stop it.
         let e = placer.calibrate(Some(&t_pose()), 0.1, Some("step back"));
-        assert!(matches!(&e, Some(CalibrationEvent::Progress(m)) if m.contains("T-pose")), "{e:?}");
+        assert!(
+            matches!(&e, Some(CalibrationEvent::Progress(m)) if m.contains("T-pose")),
+            "{e:?}"
+        );
     }
 
     #[test]
@@ -905,7 +1283,9 @@ mod tests {
             0.0,
         )
         .unwrap();
-        assert!((s.velocity[0][0] - 0.5).abs() < 1e-4, "{:?}", s.velocity[0]);
+        // Filtered: toward +x, but less than the raw 1 m/s.
+        let v = s.velocity[0];
+        assert!(v[0] > 0.05 && v[0] < 1.0 && v[1] == 0.0, "{v:?}");
     }
 
     #[test]
@@ -917,11 +1297,13 @@ mod tests {
         s.send(at(0.1), [None; 2], NO_INPUTS, false, 0.1, 0.0)
             .unwrap();
         assert!(s.velocity[0][0] > 0.0);
+        let held = s.last[0];
+        assert!(held.is_some());
         // Lost for 0.3 s: still sent at the last position, not moving.
         for _ in 0..3 {
             s.send([None; 2], [None; 2], NO_INPUTS, false, 0.1, 0.0)
                 .unwrap();
-            assert_eq!(s.last[0], Some([0.1, 0.0, 0.0]));
+            assert_eq!(s.last[0], held);
             assert_eq!(s.velocity[0], [0.0; 3]);
         }
         // Back: no velocity jump from the held position.

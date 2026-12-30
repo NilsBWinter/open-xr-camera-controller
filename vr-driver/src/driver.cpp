@@ -45,7 +45,7 @@ namespace {
 // Must match src/vr.rs.
 constexpr uint16_t kPort = 41700;
 constexpr char kMagic[4] = {'O', 'X', 'R', 'C'};
-constexpr uint8_t kVersion = 5;
+constexpr uint8_t kVersion = 6;
 // WireHand::buttons bits (src/vr.rs BUTTON_*).
 constexpr uint8_t kButtonA = 1, kButtonB = 2, kButtonSystem = 4, kButtonStick = 8;
 // The trigger "clicks" from this value on (real Index: a click at the end of
@@ -79,6 +79,7 @@ struct WireHand {
     float trigger;  // 0..1
     float grip;     // 0..1
     float stick[2]; // -1..1, + = right / forward
+    float angular[3]; // palm angular velocity, rad/s, body frame with OpenVR axes
 };
 struct Packet {
     char magic[4];
@@ -91,7 +92,7 @@ struct Packet {
     WireHand hands[2];  // left, right
 };
 #pragma pack(pop)
-static_assert(sizeof(Packet) == 16 + 2 * 80, "wire format");
+static_assert(sizeof(Packet) == 16 + 2 * 92, "wire format");
 
 using Clock = std::chrono::steady_clock;
 
@@ -313,6 +314,13 @@ public:
                 pose.vecPosition[i] = head.pos[i] + offset[i] - wrist_offset[i];
                 pose.vecVelocity[i] = age <= kMaxExtrapolation ? velocity[i] : 0.0;
             }
+            // The palm's turn rate, in world space like the velocity: the
+            // controller is yaw × palm × constant, so it turns like the
+            // palm, rotated by the yaw. SteamVR predicts the rotation with it.
+            if (aligned && hand_.rotation_valid && age <= kMaxExtrapolation) {
+                const double angular[3] = {hand_.angular[0], hand_.angular[1], hand_.angular[2]};
+                Rotate(YawQuaternion(head.yaw), angular, pose.vecAngularVelocity);
+            }
             // The position shows the hand as it was when the camera took the
             // image: `latency` before sending plus `age` since. SteamVR
             // predicts forward from there with the velocity.
@@ -464,7 +472,7 @@ class Provider : public IServerTrackedDeviceProvider {
 public:
     EVRInitError Init(IVRDriverContext *context) override {
         VR_INIT_SERVER_DRIVER_CONTEXT(context);
-        Log("driver loaded (step 5c: hands and controller inputs over UDP)");
+        Log("driver loaded (wire v6: hands, controller inputs and rotation prediction over UDP)");
         OpenSocket();
         for (Controller *c : {&left_, &right_}) {
             if (!VRServerDriverHost()->TrackedDeviceAdded(c->Serial(),
