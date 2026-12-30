@@ -14,6 +14,7 @@ use std::{
 
 use anyhow::{Result, bail};
 
+use crate::placement::{Placement, PlacementGuide};
 use crate::vr::{CalibrationEvent, HandPlacer, HandShape, VrSender};
 use crate::{
     angles::Side,
@@ -74,6 +75,8 @@ pub struct Frame {
     /// Hand model results this frame, one per side whose forearm is visible
     /// (check [`Hand::found`]).
     pub hands: Vec<Hand>,
+    /// Placement guide checks, while VR output is on.
+    pub placement: Option<Placement>,
 }
 
 /// State shared between the capture thread and the UI.
@@ -272,6 +275,7 @@ fn capture_loop(
     let mut vr: Option<VrSender> = None;
     // Kept while VR output is switched off and on: holds the calibration.
     let mut placer = HandPlacer::with_log();
+    let mut guide = PlacementGuide::default();
     let mut signal_log = SignalLog::from_env();
     let mut frame_dump = crate::debug_dump::DumpDir::from_env("OXR_FRAME_DIR");
 
@@ -353,7 +357,8 @@ fn capture_loop(
             .update(pose.as_ref(), &hands, dt, calibration)
             .to_vec();
         if let Some(log) = &mut signal_log {
-            log.write(pose.as_ref(), &hands, &mapper, &controls);
+            // The guide's values are from the previous frame (it runs below).
+            log.write(pose.as_ref(), &hands, &mapper, &controls, guide.measures());
         }
 
         let mut s = shared.lock().unwrap();
@@ -395,12 +400,16 @@ fn capture_loop(
                 }
             }
         }
+        let mut placement = None;
         if let Some(v) = &mut vr {
             if std::mem::take(&mut s.vr_calibrate) {
                 placer.start_calibration();
             }
+            let checks = guide.update(pose.as_ref(), dt).clone();
+            let waiting = (!guide.ready()).then(|| checks.first_hint().unwrap_or("hold still"));
+            placement = Some(checks);
             let mut save_facing = false;
-            match placer.calibrate(pose.as_ref(), dt) {
+            match placer.calibrate(pose.as_ref(), dt, waiting) {
                 Some(CalibrationEvent::Progress(m) | CalibrationEvent::Failed(m)) => {
                     s.vr_calibration = Some(m);
                 }
@@ -444,6 +453,7 @@ fn capture_loop(
             pose,
             raw_pose,
             hands,
+            placement,
         });
         let elapsed = window.elapsed().as_secs_f32();
         if elapsed >= 1.0 {
@@ -514,6 +524,7 @@ impl SignalLog {
         hands: &[Hand],
         mapper: &Mapper,
         controls: &[ControlState],
+        placement: (Option<f32>, Option<f32>),
     ) {
         let bindings = &mapper.bindings;
         let floor: &FloorTracker = mapper.floor();
@@ -544,6 +555,7 @@ impl SignalLog {
                 header.push(format!("grip reach {side}"));
                 header.push(format!("palm facing {side}"));
             }
+            header.extend(["placement off center".to_string(), "placement turn".to_string()]);
             header.extend(Self::JOINTS.iter().map(|j| format!("score {j:?}")));
             let _ = writeln!(self.out, "{}", header.join(","));
         }
@@ -587,6 +599,8 @@ impl SignalLog {
             row.push(fmt(parts.and_then(|p| p.1).map(grip)));
             row.push(fmt(parts.map(|p| p.2)));
         }
+        row.push(fmt(placement.0));
+        row.push(fmt(placement.1));
         row.extend(
             Self::JOINTS
                 .iter()
