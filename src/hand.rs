@@ -412,7 +412,10 @@ impl Hand {
     fn reach_curls(&self) -> Option<[f32; 5]> {
         use landmark::*;
         let lm = &self.landmarks;
-        let axis = (lm[MIDDLE_MCP].0 - lm[WRIST].0, lm[MIDDLE_MCP].1 - lm[WRIST].1);
+        let axis = (
+            lm[MIDDLE_MCP].0 - lm[WRIST].0,
+            lm[MIDDLE_MCP].1 - lm[WRIST].1,
+        );
         let len2 = axis.0 * axis.0 + axis.1 * axis.1;
         if len2 < 1.0 {
             return None;
@@ -811,7 +814,11 @@ mod tests {
         }
         assert!(h.palm_facing() < 1e-4);
         // (The shifted knuckles bend the 3D fingers by ~2°: curl ~0.01.)
-        assert!(h.measure_curls()[1..].iter().all(|&c| c < 0.02), "{:?}", h.measure_curls());
+        assert!(
+            h.measure_curls()[1..].iter().all(|&c| c < 0.02),
+            "{:?}",
+            h.measure_curls()
+        );
     }
 
     #[test]

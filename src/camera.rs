@@ -124,6 +124,8 @@ pub struct Shared {
     /// Assumed delay inside the camera (before the app gets the image), in
     /// milliseconds; added to the measured processing time for prediction.
     pub vr_prediction_ms: f32,
+    /// VR smoothing, 0 (lively) .. 1 (calm); see `vr::DEFAULT_SMOOTHING`.
+    pub vr_smoothing: f32,
     /// The hand positions last sent to the driver (meters, body frame).
     pub vr_hands: crate::vr::HandPositions,
 }
@@ -276,6 +278,7 @@ fn capture_loop(
     // Kept while VR output is switched off and on: holds the calibration.
     let mut placer = HandPlacer::with_log();
     let mut guide = PlacementGuide::default();
+    let mut wrists = crate::vr::WristGuard::default();
     let mut signal_log = SignalLog::from_env();
     let mut frame_dump = crate::debug_dump::DumpDir::from_env("OXR_FRAME_DIR");
 
@@ -358,7 +361,15 @@ fn capture_loop(
             .to_vec();
         if let Some(log) = &mut signal_log {
             // The guide's values are from the previous frame (it runs below).
-            log.write(pose.as_ref(), &hands, &mapper, &controls, guide.measures());
+            let sent_turn = vr.as_ref().map(VrSender::angular_speeds);
+            log.write(
+                pose.as_ref(),
+                &hands,
+                &mapper,
+                &controls,
+                guide.measures(),
+                sent_turn,
+            );
         }
 
         let mut s = shared.lock().unwrap();
@@ -425,7 +436,7 @@ fn capture_loop(
                 1.75
             };
             let positions = pose.as_ref().map_or([None; 2], |p| {
-                placer.place(p, body_height, s.vr_width_scale)
+                placer.place(&wrists.check(p, dt), body_height, s.vr_width_scale)
             });
             s.vr_hands = positions;
             let shapes = std::array::from_fn(|i| {
@@ -438,6 +449,7 @@ fn capture_loop(
                     })
             });
             let latency = now.elapsed().as_secs_f32() + s.vr_prediction_ms / 1000.0;
+            v.smoothing = s.vr_smoothing;
             let inputs = crate::vr::vr_inputs(&mapper.bindings, &controls);
             if let Err(e) = v.send(positions, shapes, inputs, save_facing, dt, latency) {
                 s.vr_status = Some(format!("VR error: {e:#}"));
@@ -474,6 +486,9 @@ struct SignalLog {
     out: std::io::BufWriter<std::fs::File>,
     start: Instant,
     header_written: bool,
+    /// Per side: the last measured palm rotation and when, for the raw
+    /// turn rate.
+    palms: [Option<(crate::quat::Quat, Instant)>; 2],
 }
 
 impl SignalLog {
@@ -515,6 +530,7 @@ impl SignalLog {
             out: std::io::BufWriter::new(file),
             start: Instant::now(),
             header_written: false,
+            palms: [None; 2],
         })
     }
 
@@ -525,6 +541,7 @@ impl SignalLog {
         mapper: &Mapper,
         controls: &[ControlState],
         placement: (Option<f32>, Option<f32>),
+        sent_turn: Option<[f32; 2]>,
     ) {
         let bindings = &mapper.bindings;
         let floor: &FloorTracker = mapper.floor();
@@ -556,7 +573,14 @@ impl SignalLog {
                 header.push(format!("grip reach {side}"));
                 header.push(format!("palm facing {side}"));
             }
-            header.extend(["placement off center".to_string(), "placement turn".to_string()]);
+            header.extend([
+                "placement off center".to_string(),
+                "placement turn".to_string(),
+            ]);
+            for side in ["L", "R"] {
+                header.push(format!("palm turn raw {side} (deg/s)"));
+                header.push(format!("palm turn sent {side} (deg/s)"));
+            }
             header.extend(Self::JOINTS.iter().map(|j| format!("score {j:?}")));
             let _ = writeln!(self.out, "{}", header.join(","));
         }
@@ -605,6 +629,32 @@ impl SignalLog {
         }
         row.push(fmt(placement.0));
         row.push(fmt(placement.1));
+        for side in [Side::Left, Side::Right] {
+            let i = side as usize;
+            let now = Instant::now();
+            let rotation = hands
+                .iter()
+                .find(|h| h.side == side && h.found())
+                .and_then(Hand::palm_rotation);
+            let raw = match (self.palms[i], rotation) {
+                (Some((before, at)), Some(r)) => {
+                    let w = crate::quat::angular_velocity(
+                        before,
+                        r,
+                        now.duration_since(at).as_secs_f32(),
+                    );
+                    Some(
+                        (w[0] * w[0] + w[1] * w[1] + w[2] * w[2])
+                            .sqrt()
+                            .to_degrees(),
+                    )
+                }
+                _ => None,
+            };
+            self.palms[i] = rotation.map(|r| (r, now));
+            row.push(fmt(raw));
+            row.push(fmt(sent_turn.map(|t| t[i])));
+        }
         row.extend(
             Self::JOINTS
                 .iter()

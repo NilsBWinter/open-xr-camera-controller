@@ -77,6 +77,7 @@ struct App {
     vr_width_scale: f32,
     /// Assumed camera delay for VR prediction, milliseconds.
     vr_prediction_ms: f32,
+    vr_smoothing: f32,
     /// "Face camera" was clicked; handed to the worker once.
     vr_calibrate: bool,
     /// Active body → controller mapping (sent to the worker on camera start
@@ -176,6 +177,7 @@ impl App {
             body_height: settings::load_body_height().unwrap_or(1.75),
             vr_width_scale: settings::load_vr_width_scale().unwrap_or(1.0),
             vr_prediction_ms: settings::load_vr_prediction_ms().unwrap_or(50.0),
+            vr_smoothing: settings::load_vr_smoothing().unwrap_or(vr::DEFAULT_SMOOTHING),
             vr_calibrate: false,
             bindings: default_bindings(),
             profiles: profile::list(),
@@ -472,6 +474,7 @@ impl App {
             s.body_height = self.body_height;
             s.vr_width_scale = self.vr_width_scale;
             s.vr_prediction_ms = self.vr_prediction_ms;
+            s.vr_smoothing = self.vr_smoothing;
             s.vr_calibrate |= std::mem::take(&mut self.vr_calibrate);
             s.latest.take()
         }) else {
@@ -610,6 +613,25 @@ impl eframe::App for App {
                         );
                     if prediction.changed() {
                         settings::save_vr_prediction_ms(self.vr_prediction_ms);
+                    }
+                    ui.label("Smoothing");
+                    let mut percent = self.vr_smoothing * 100.0;
+                    let smoothing = ui
+                        .add(
+                            egui::DragValue::new(&mut percent)
+                                .speed(1.0)
+                                .range(0.0..=100.0)
+                                .fixed_decimals(0)
+                                .suffix(" %"),
+                        )
+                        .on_hover_text(
+                            "How calm the VR hands are: higher = steadier hands at rest but \
+                             more lag when you start to move, lower = livelier but more \
+                             jitter. Fast moves get through either way",
+                        );
+                    if smoothing.changed() {
+                        self.vr_smoothing = percent / 100.0;
+                        settings::save_vr_smoothing(self.vr_smoothing);
                     }
                     if ui
                         .button("Calibrate")
@@ -1366,9 +1388,17 @@ fn draw_placement(painter: &egui::Painter, placement: &placement::Placement, rec
     let green = Color32::from_rgb(60, 220, 90);
     let red = Color32::from_rgb(255, 80, 80);
     let half = placement::MAX_OFF_CENTER * rect.width();
-    let band = if placement.centered.is_none() { green } else { red };
+    let band = if placement.centered.is_none() {
+        green
+    } else {
+        red
+    };
     for x in [rect.center().x - half, rect.center().x + half] {
-        painter.vline(x, rect.y_range(), Stroke::new(1.0, band.gamma_multiply(0.6)));
+        painter.vline(
+            x,
+            rect.y_range(),
+            Stroke::new(1.0, band.gamma_multiply(0.6)),
+        );
     }
     let checks = [
         ("Distance", placement.distance),

@@ -84,6 +84,38 @@ fn normalize_quat(q: Quat) -> Quat {
     q.map(|v| v / len)
 }
 
+/// The product `a · b` (first `b`, then `a`).
+pub fn mul(a: Quat, b: Quat) -> Quat {
+    let [aw, ax, ay, az] = a;
+    let [bw, bx, by, bz] = b;
+    [
+        aw * bw - ax * bx - ay * by - az * bz,
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+    ]
+}
+
+/// The inverse of a unit quaternion.
+pub fn conjugate(q: Quat) -> Quat {
+    [q[0], -q[1], -q[2], -q[3]]
+}
+
+/// The angular velocity (axis × radians/s, in the frame the rotations are
+/// expressed in) that turns `from` into `to` in `dt` seconds, the short way.
+pub fn angular_velocity(from: Quat, to: Quat, dt: f32) -> Vec3 {
+    let mut d = mul(to, conjugate(from));
+    if d[0] < 0.0 {
+        d = d.map(|v| -v); // the same rotation, the short way
+    }
+    let s = (d[1] * d[1] + d[2] * d[2] + d[3] * d[3]).sqrt();
+    if s < 1e-9 || dt <= 0.0 {
+        return [0.0; 3];
+    }
+    let angle = 2.0 * s.atan2(d[0]);
+    [d[1], d[2], d[3]].map(|v| v / s * angle / dt)
+}
+
 /// Moves `from` toward `to` by `t` (0..1), along the shorter way.
 pub fn nlerp(from: Quat, to: Quat, t: f32) -> Quat {
     let same_side = from.iter().zip(&to).map(|(a, b)| a * b).sum::<f32>() >= 0.0;
@@ -147,6 +179,27 @@ mod tests {
         assert!(close(y, [0.0, 1.0, 0.0]));
         assert!(close(z, [0.0, 0.0, 1.0]), "out of the palm: {z:?}");
         assert!(close(cross(x, y), z), "right-handed");
+    }
+
+    #[test]
+    fn angular_velocity_is_axis_times_rate() {
+        let about_y = |deg: f32| {
+            let h = deg.to_radians() / 2.0;
+            [h.cos(), 0.0, h.sin(), 0.0]
+        };
+        // 9° in 0.05 s about y = π rad/s about y.
+        let w = angular_velocity(about_y(30.0), about_y(39.0), 0.05);
+        let close = |a: Vec3, b: Vec3| a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-3);
+        assert!(close(w, [0.0, std::f32::consts::PI, 0.0]), "{w:?}");
+        // The sign flipped quaternion is the same rotation: still the short way.
+        let w = angular_velocity(about_y(30.0), about_y(39.0).map(|v| -v), 0.05);
+        assert!(close(w, [0.0, std::f32::consts::PI, 0.0]), "{w:?}");
+        // In the frame of the rotations: a turn about world x after a turn
+        // about y still reads as about world x.
+        let about_x = [0.1f32.cos(), 0.1f32.sin(), 0.0, 0.0]; // 0.2 rad
+        let w = angular_velocity(about_y(90.0), mul(about_x, about_y(90.0)), 1.0);
+        assert!(close(w, [0.2, 0.0, 0.0]), "{w:?}");
+        assert_eq!(angular_velocity(about_y(5.0), about_y(5.0), 0.05), [0.0; 3]);
     }
 
     #[test]
