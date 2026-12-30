@@ -80,7 +80,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 | 5 | Output: VR controllers (Valve Index style) via our own SteamVR/OpenVR driver fed by the app over local UDP. User choices 2026-12-21: **support both** headset-on (hands relative to the Index HMD) and no-headset (fixed space); **thin C++ driver**, all logic in Rust | in progress (`feature/vr-driver`) |
 | 5a | Driver skeleton: `vr-driver/` C++ driver adds two controllers at a fixed pose; `scripts/register-vr-driver.sh` | done: loads in the snap SteamVR, both controller icons green (user-checked 2026-12-21) |
 | 5b | App → driver UDP link: hand positions → controller poses, relative to the HMD (or a fixed head). Part 1: `src/vr.rs` sends both hands (body frame, meters) + velocity to `127.0.0.1:41700`; driver places them at the HMD's raw pose, turned by the saved facing yaw, grip pitched 65° down. Part 2: depth from arm foreshortening with a T-pose **Calibrate** button (7 s countdown, 1 s measure; arm lengths + facing yaw), dead zone, averaged body unit, smoothing, perspective correction; UI: 🥽 VR output, Height, Width, Calibrate, "forward L/R" in the status bar | done, user-tested 2026-12-21: controllers at the sides with hanging arms, facing front, move forward when reaching, no shaking. Forward reach probably short (log: T-pose upper arm 0.44 vs 0.50–0.59 in other poses) |
-| 5c | Inputs: Index-like input profile ("knuckles"), grip/trigger from hand openness, buttons via presets | planned |
+| 5c | Inputs (user choices 2026-12-21: VR targets in the presets, grip/trigger from finger curl, walk by stepping in place, strafe by side steps). Part 1: `Target::Vr*` (trigger, grip, A, B, system, stick click, stick X/Y per side) in the mapping editor; signals `FingerCurl(finger, side)` + `GripCurl(side)`; built-in preset **"VR"** (`mapping::vr_bindings`: index curl 0.4–0.65 → trigger, grip curl 0.4–0.85 → grip); `vr::vr_inputs` sends them in wire v5; driver creates the Index inputs (trigger/grip value + click/touch/force, a/b/system, thumbstick). Curls smoothed in the `HandTracker` (0.4), duplicate-hand guard, curls 0 while a hand hangs (`relax_hanging`, wrist < −0.7 body units below the shoulder), finger curl blended from 3D joint angles and 2D reach by palm facing. Part 2 (open): step-in-place walking → left stick Y, side steps → left stick X | part 1 user-tested 2026-12-30: hanging hands quiet, trigger works with the palm toward the camera; right hand worse than left |
 | 5d | Hands instead of controllers (user request 2026-12-21; order agreed: 5b depth → 5d hands → 5c inputs). Part 1: finger curl per finger from the hand model's **3D world landmarks** (joint angles; `Hand::finger_curls`), smoothed, sent in wire v2; driver fills the SteamVR hand skeleton + `/input/finger/*`, presents as Index (`knuckles`). Part 2: palm rotation from the world landmarks (`Hand::palm_rotation`, crop rotation undone, camera → body frame with OpenVR axes); the driver builds the same palm frame (`quat::palm_frame` ↔ `PalmFrame`) from the skeleton in controller space and aligns controller rotation + skeleton wrist to the real palm/wrist (wire v3). Short dropouts (≤ 0.4 s) hold the last position. Prediction: each packet carries the data age (capture → send + "Prediction" setting, default 50 ms; wire v4), driver sets `poseTimeOffset` (≤ 0.25 s) | part 1 + 2 user-tested 2026-12-21 in Aperture Hand Lab: fingers follow (left better than right), rotation works, no flicker after the hold, 50 ms prediction feels best. Open: position "a bit off" (check after a proper camera placement, see 8); rotation not predicted (no angular velocity) |
 | 6 | Tracking-data API for other apps (e.g. OSC/UDP or WebSocket) | idea |
 | 7a | Mapping profiles: TOML files per game, picker + ⟳ reload + "Save copy" in the toolbar, last profile remembered, live switch without reconnecting the gamepad | done: v0.13.0 (`feature/mapping-profiles`), user-tested 2026-12-21 |
@@ -342,6 +342,15 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - **Index controller render model axes:** in `valve_controller_knu_1_0_*` the origin is at the top of the ring and the
   grip runs toward **+z** (0.02…0.20 m). With an unrotated pose it lies flat, grip pointing back into the body
   ("faces backwards"); the driver pitches it 65° about x so the grip points down.
+- **Finger curl from one camera (5c, logs 2026-12-21/30, `OXR_SIGNAL_LOG` logs per hand: index/grip joint and reach
+  curls, palm facing):** the 3D world landmarks' depth is a guess: with the palm or back toward the camera a finger
+  bending toward the lens read only 0.65–0.75 (an index pull worked only with the hand held sideways). Fix: a 2D
+  "reach" curl (how far the tip still reaches past its knuckle along wrist → middle knuckle in the image; open 0.75,
+  fist 0 palm lengths, guessed) blended with the joint-angle curl by `palm_facing` (|depth| of the palm normal). With
+  the palm facing, reach spans 0–1; half-turned hands stay weak (right index reach barely moves). Hanging hands are
+  small and tilted in the image and read 0.3–0.8 curl: ignore them (`relax_hanging`). A trigger needs a full value
+  (driver click at 0.9) for many games, so map a normal pull to 1. A second camera (side view, real depth) would help
+  but doubles hand inference on low-end hardware: later, if single-camera fingers stay unreliable.
 - **"3D Camera: eTronVideo" is the Valve Index headset's front camera** (USB 28de:2400), not a separate camera.
 - **Index HMD standby:** lying still, the headset enters standby; once its USB HID devices then errored and SteamVR
   showed it "off" until woken/restarted. Not related to our driver.
@@ -488,6 +497,8 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   lock (user idea) and step lock. All thresholds from logged user data (`OXR_SIGNAL_LOG`).
 - 2026-12-21: VR (5): own thin C++ OpenVR driver + Rust app over local UDP (no maintained Rust driver crate; hobo_vr
   has Linux issues). Support both headset-relative and no-headset placement (user).
+- 2026-12-30: 5c part 1 (VR controller inputs from the fingers) committed on `feature/vr-controls`; user chose to do
+  the placement guide (roadmap 8) next, before 5c part 2 (walking).
 - 2026-12-21: v0.14.0: Mapping editor with live apply (state kept while tuning) + presets: locked original,
   named custom presets with rename/delete, per-binding reset to original (all user-chosen).
 - 2026-12-21: v0.13.0: Mapping profiles (7a) as hand-edited TOML with readable keys (not serde's default enum

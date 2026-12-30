@@ -45,7 +45,16 @@ namespace {
 // Must match src/vr.rs.
 constexpr uint16_t kPort = 41700;
 constexpr char kMagic[4] = {'O', 'X', 'R', 'C'};
-constexpr uint8_t kVersion = 4;
+constexpr uint8_t kVersion = 5;
+// WireHand::buttons bits (src/vr.rs BUTTON_*).
+constexpr uint8_t kButtonA = 1, kButtonB = 2, kButtonSystem = 4, kButtonStick = 8;
+// The trigger "clicks" from this value on (real Index: a click at the end of
+// the pull); touch counts from a small value on.
+constexpr float kTriggerClick = 0.9f;
+constexpr float kTouch = 0.05f;
+// Grip force (squeeze) starts when the grip is this closed; some games grab
+// with the force instead of the value.
+constexpr float kGripForceFrom = 0.7f;
 constexpr uint8_t kFlagCalibrateFacing = 1;
 // A hand counts as lost when no packet came for this long.
 constexpr double kStaleSeconds = 0.5;
@@ -62,11 +71,14 @@ struct WireHand {
     uint8_t valid;           // position valid
     uint8_t fingers_valid;   // curls valid (the hand model found the hand)
     uint8_t rotation_valid;  // rotation valid
-    uint8_t pad;
+    uint8_t buttons;         // kButton* bits
     float pos[3];   // meters, body frame, relative to the head
     float vel[3];   // meters/second, body frame
     float curl[5];  // thumb, index, middle, ring, little: 0 straight .. 1 fist
     float rot[4];   // palm rotation (w, x, y, z), body frame with OpenVR axes
+    float trigger;  // 0..1
+    float grip;     // 0..1
+    float stick[2]; // -1..1, + = right / forward
 };
 struct Packet {
     char magic[4];
@@ -79,7 +91,7 @@ struct Packet {
     WireHand hands[2];  // left, right
 };
 #pragma pack(pop)
-static_assert(sizeof(Packet) == 16 + 2 * 64, "wire format");
+static_assert(sizeof(Packet) == 16 + 2 * 80, "wire format");
 
 using Clock = std::chrono::steady_clock;
 
@@ -242,6 +254,7 @@ public:
                                                    VRScalarType_Absolute,
                                                    VRScalarUnits_NormalizedOneSided);
         }
+        CreateInputs(props);
         UpdateSkeleton();  // SteamVR wants skeleton data right away
         MeasureSkeletonPalm();
         Log(std::string("activated ") + Serial());
@@ -310,10 +323,71 @@ public:
         pose_ = pose;
         VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, pose, sizeof(DriverPose_t));
         UpdateSkeleton();
+        // Inputs go neutral when the app stops sending.
+        UpdateInputs(has_data_ && age <= kStaleSeconds ? hand_ : WireHand{});
     }
 
 private:
     bool IsLeft() const { return role_ == TrackedControllerRole_LeftHand; }
+
+    // The Index controller inputs (paths from Valve's
+    // index_controller_profile.json) that the app can drive.
+    enum Bool { kA, kATouch, kB, kBTouch, kSystem, kTriggerClick, kTriggerTouch, kGripTouch,
+                kStickClick, kStickTouch, kBoolCount };
+    enum Scalar { kTrigger, kGrip, kGripForce, kStickX, kStickY, kScalarCount };
+
+    void CreateInputs(PropertyContainerHandle_t props) {
+        const char *const bools[kBoolCount] = {
+            "/input/a/click",       "/input/a/touch",        "/input/b/click",
+            "/input/b/touch",       "/input/system/click",   "/input/trigger/click",
+            "/input/trigger/touch", "/input/grip/touch",     "/input/thumbstick/click",
+            "/input/thumbstick/touch"};
+        for (int i = 0; i < kBoolCount; ++i) {
+            if (VRDriverInput()->CreateBooleanComponent(props, bools[i], &bools_[i]) !=
+                VRInputError_None) {
+                bools_[i] = k_ulInvalidInputComponentHandle;
+            }
+        }
+        struct ScalarSpec { const char *path; EVRScalarUnits units; };
+        const ScalarSpec scalars[kScalarCount] = {
+            {"/input/trigger/value", VRScalarUnits_NormalizedOneSided},
+            {"/input/grip/value", VRScalarUnits_NormalizedOneSided},
+            {"/input/grip/force", VRScalarUnits_NormalizedOneSided},
+            {"/input/thumbstick/x", VRScalarUnits_NormalizedTwoSided},
+            {"/input/thumbstick/y", VRScalarUnits_NormalizedTwoSided}};
+        for (int i = 0; i < kScalarCount; ++i) {
+            if (VRDriverInput()->CreateScalarComponent(props, scalars[i].path, &scalars_[i],
+                                                       VRScalarType_Absolute,
+                                                       scalars[i].units) != VRInputError_None) {
+                scalars_[i] = k_ulInvalidInputComponentHandle;
+            }
+        }
+    }
+
+    void UpdateInputs(const WireHand &h) {
+        const auto clamp = [](float v, float lo, float hi) { return std::fmin(std::fmax(v, lo), hi); };
+        const float trigger = clamp(h.trigger, 0.f, 1.f), grip = clamp(h.grip, 0.f, 1.f);
+        const float sx = clamp(h.stick[0], -1.f, 1.f), sy = clamp(h.stick[1], -1.f, 1.f);
+        const bool bools[kBoolCount] = {
+            (h.buttons & kButtonA) != 0, (h.buttons & kButtonA) != 0,
+            (h.buttons & kButtonB) != 0, (h.buttons & kButtonB) != 0,
+            (h.buttons & kButtonSystem) != 0, trigger >= kTriggerClick,
+            trigger >= kTouch, grip >= kTouch,
+            (h.buttons & kButtonStick) != 0,
+            (h.buttons & kButtonStick) != 0 || std::fabs(sx) + std::fabs(sy) >= kTouch};
+        const float force = clamp((grip - kGripForceFrom) / (1.f - kGripForceFrom), 0.f, 1.f);
+        const float scalars[kScalarCount] = {trigger, grip, force, sx, sy};
+        for (int i = 0; i < kBoolCount; ++i) {
+            if (bools_[i] != k_ulInvalidInputComponentHandle) {
+                VRDriverInput()->UpdateBooleanComponent(bools_[i], bools[i], 0.0);
+            }
+        }
+        for (int i = 0; i < kScalarCount; ++i) {
+            if (scalars_[i] != k_ulInvalidInputComponentHandle) {
+                VRDriverInput()->UpdateScalarComponent(scalars_[i], scalars[i], 0.0);
+            }
+        }
+    }
 
     // The skeleton's open-hand palm frame and wrist position in controller
     // space (bone transforms are relative to their parent bone).
@@ -375,6 +449,8 @@ private:
         k_ulInvalidInputComponentHandle, k_ulInvalidInputComponentHandle,
         k_ulInvalidInputComponentHandle, k_ulInvalidInputComponentHandle};
     float curls_[5] = {};
+    VRInputComponentHandle_t bools_[kBoolCount] = {};
+    VRInputComponentHandle_t scalars_[kScalarCount] = {};
     HmdQuaternion_t palm_ = {1.0, 0.0, 0.0, 0.0};  // real palm, body frame
     bool has_palm_ = false;
     HmdQuaternion_t skeleton_palm_ = {1.0, 0.0, 0.0, 0.0};  // controller space
@@ -388,7 +464,7 @@ class Provider : public IServerTrackedDeviceProvider {
 public:
     EVRInitError Init(IVRDriverContext *context) override {
         VR_INIT_SERVER_DRIVER_CONTEXT(context);
-        Log("driver loaded (step 5d: hand positions, finger curls and rotation over UDP)");
+        Log("driver loaded (step 5c: hands and controller inputs over UDP)");
         OpenSocket();
         for (Controller *c : {&left_, &right_}) {
             if (!VRServerDriverHost()->TrackedDeviceAdded(c->Serial(),

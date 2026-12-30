@@ -13,7 +13,7 @@
 use serde::Deserialize;
 
 use crate::angles::Side;
-use crate::hand::Hand;
+use crate::hand::{Finger, Hand};
 use crate::motion::FloorTracker;
 use crate::pose::Pose;
 use crate::signals::{Calibration, Signal};
@@ -29,7 +29,8 @@ pub const JUMP_LOCK: f32 = 0.4;
 /// the lean stick on every step (live log 2026-12-20; 0.3 s was too short).
 pub const STEP_LOCK: f32 = 0.8;
 
-/// Controls of a virtual Xbox-style gamepad.
+/// Controls of the virtual Xbox-style gamepad and of the two virtual VR
+/// (Valve Index) controllers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     A,
@@ -52,10 +53,21 @@ pub enum Target {
     /// Triggers, 0..1.
     LeftTrigger,
     RightTrigger,
+    /// VR controller trigger and grip, 0..1.
+    VrTrigger(Side),
+    VrGrip(Side),
+    /// VR controller buttons.
+    VrA(Side),
+    VrB(Side),
+    VrSystem(Side),
+    VrStickClick(Side),
+    /// VR controller thumbstick, -1..1 (+ = right / forward).
+    VrStickX(Side),
+    VrStickY(Side),
 }
 
 impl Target {
-    pub const ALL: [Target; 18] = [
+    pub const ALL: [Target; 34] = [
         Self::A,
         Self::B,
         Self::X,
@@ -74,7 +86,38 @@ impl Target {
         Self::RightStickY,
         Self::LeftTrigger,
         Self::RightTrigger,
+        Self::VrTrigger(Side::Left),
+        Self::VrGrip(Side::Left),
+        Self::VrA(Side::Left),
+        Self::VrB(Side::Left),
+        Self::VrSystem(Side::Left),
+        Self::VrStickX(Side::Left),
+        Self::VrStickY(Side::Left),
+        Self::VrStickClick(Side::Left),
+        Self::VrTrigger(Side::Right),
+        Self::VrGrip(Side::Right),
+        Self::VrA(Side::Right),
+        Self::VrB(Side::Right),
+        Self::VrSystem(Side::Right),
+        Self::VrStickX(Side::Right),
+        Self::VrStickY(Side::Right),
+        Self::VrStickClick(Side::Right),
     ];
+
+    /// Whether this is a VR controller input (else a gamepad control).
+    pub fn is_vr(self) -> bool {
+        matches!(
+            self,
+            Self::VrTrigger(_)
+                | Self::VrGrip(_)
+                | Self::VrA(_)
+                | Self::VrB(_)
+                | Self::VrSystem(_)
+                | Self::VrStickClick(_)
+                | Self::VrStickX(_)
+                | Self::VrStickY(_)
+        )
+    }
 
     /// Stable name in profile files.
     pub fn key(self) -> &'static str {
@@ -97,6 +140,22 @@ impl Target {
             Self::RightStickY => "right_stick_y",
             Self::LeftTrigger => "lt",
             Self::RightTrigger => "rt",
+            Self::VrTrigger(Side::Left) => "vr.left.trigger",
+            Self::VrGrip(Side::Left) => "vr.left.grip",
+            Self::VrA(Side::Left) => "vr.left.a",
+            Self::VrB(Side::Left) => "vr.left.b",
+            Self::VrSystem(Side::Left) => "vr.left.system",
+            Self::VrStickX(Side::Left) => "vr.left.stick_x",
+            Self::VrStickY(Side::Left) => "vr.left.stick_y",
+            Self::VrStickClick(Side::Left) => "vr.left.stick_click",
+            Self::VrTrigger(Side::Right) => "vr.right.trigger",
+            Self::VrGrip(Side::Right) => "vr.right.grip",
+            Self::VrA(Side::Right) => "vr.right.a",
+            Self::VrB(Side::Right) => "vr.right.b",
+            Self::VrSystem(Side::Right) => "vr.right.system",
+            Self::VrStickX(Side::Right) => "vr.right.stick_x",
+            Self::VrStickY(Side::Right) => "vr.right.stick_y",
+            Self::VrStickClick(Side::Right) => "vr.right.stick_click",
         }
     }
 
@@ -120,6 +179,22 @@ impl Target {
             Self::RightStickY => "Right stick Y",
             Self::LeftTrigger => "LT",
             Self::RightTrigger => "RT",
+            Self::VrTrigger(Side::Left) => "VR L trigger",
+            Self::VrGrip(Side::Left) => "VR L grip",
+            Self::VrA(Side::Left) => "VR L A",
+            Self::VrB(Side::Left) => "VR L B",
+            Self::VrSystem(Side::Left) => "VR L system",
+            Self::VrStickX(Side::Left) => "VR L stick X",
+            Self::VrStickY(Side::Left) => "VR L stick Y",
+            Self::VrStickClick(Side::Left) => "VR L stick click",
+            Self::VrTrigger(Side::Right) => "VR R trigger",
+            Self::VrGrip(Side::Right) => "VR R grip",
+            Self::VrA(Side::Right) => "VR R A",
+            Self::VrB(Side::Right) => "VR R B",
+            Self::VrSystem(Side::Right) => "VR R system",
+            Self::VrStickX(Side::Right) => "VR R stick X",
+            Self::VrStickY(Side::Right) => "VR R stick Y",
+            Self::VrStickClick(Side::Right) => "VR R stick click",
         }
     }
 }
@@ -345,6 +420,58 @@ pub fn default_bindings() -> Vec<Binding> {
     ]
 }
 
+/// The built-in VR mapping: the virtual Index controllers' trigger and grip
+/// follow the fingers, like on real Index controllers (bending the index
+/// finger pulls the trigger, closing the other fingers grips). Thresholds
+/// from the log of 2026-12-21: open hand ~0.1, relaxed hanging hand
+/// 0.15–0.5 (must not pull, now relaxed by [`relax_hanging`]), fist
+/// 0.95–1.0. Log of 2026-12-30, other fingers closed: index stretched
+/// 0.2–0.35, a normal trigger pull only 0.65–0.75, so the trigger is full
+/// (and clicks, at 0.9 in the driver) from 0.65.
+pub fn vr_bindings() -> Vec<Binding> {
+    let axis = |from: f32, to: f32| ControlKind::Axis {
+        from,
+        to,
+        bipolar: false,
+        deadzone: 0.05,
+        recenter: 0.0,
+    };
+    let mut out = Vec::new();
+    for side in [Side::Left, Side::Right] {
+        out.push(Binding {
+            signal: Signal::FingerCurl(Finger::Index, side),
+            kind: axis(0.4, 0.65),
+            target: Target::VrTrigger(side),
+        });
+        out.push(Binding {
+            signal: Signal::GripCurl(side),
+            kind: axis(0.4, 0.85),
+            target: Target::VrGrip(side),
+        });
+    }
+    out
+}
+
+/// The hand on `side`, if the hand model found it this frame.
+fn found_hand(hands: &[Hand], side: Side) -> Option<&Hand> {
+    hands.iter().find(|h| h.side == side && h.found())
+}
+
+/// Wrist height (body units below the shoulder, see [`Signal::HandHeight`])
+/// under which a hand counts as hanging. Hanging hands read -0.8 to -1.1 in
+/// the log of 2026-12-21, raised hands about 0.
+const HANGING_HAND_HEIGHT: f32 = -0.7;
+
+/// A curl of 0 (open hand) while the hand hangs at the side. The camera sees
+/// a hanging hand small and tilted, and the hand model then reports curls of
+/// 0.3-0.8 that pulled the VR trigger and grip.
+fn relax_hanging(pose: Option<&Pose>, side: Side, curl: f32) -> f32 {
+    let hanging = pose
+        .and_then(|p| Signal::HandHeight(side).value(p))
+        .is_some_and(|h| h < HANGING_HAND_HEIGHT);
+    if hanging { 0.0 } else { curl }
+}
+
 /// Evaluates bindings frame by frame, keeping button state for hysteresis.
 pub struct Mapper {
     pub bindings: Vec<Binding>,
@@ -438,10 +565,12 @@ impl Mapper {
             .zip(&mut self.active_for);
         for ((((binding, state), missing_for), neutral), active_for) in iter {
             let signal = match binding.signal {
-                Signal::HandOpen(side) => hands
-                    .iter()
-                    .find(|h| h.side == side && h.found())
-                    .and_then(Hand::openness),
+                Signal::HandOpen(side) => found_hand(hands, side).and_then(Hand::openness),
+                Signal::FingerCurl(finger, side) => found_hand(hands, side)
+                    .map(|h| relax_hanging(pose, side, h.finger_curls()[finger as usize])),
+                Signal::GripCurl(side) => {
+                    found_hand(hands, side).map(|h| relax_hanging(pose, side, h.grip_curl()))
+                }
                 s => pose.and_then(|p| match s {
                     Signal::Jump => floor.jump(p),
                     Signal::ShoulderHeight => floor.shoulder_height(p),
@@ -587,6 +716,16 @@ mod tests {
             kind: ControlKind::Button { on, off, hold: 0.0 },
             target: Target::A,
         }])
+    }
+
+    #[test]
+    fn a_hanging_hand_does_not_curl() {
+        let hanging = with_hand_height(-1.0);
+        let raised = with_hand_height(0.0);
+        assert_eq!(relax_hanging(Some(&hanging), Side::Right, 0.7), 0.0);
+        assert_eq!(relax_hanging(Some(&raised), Side::Right, 0.7), 0.7);
+        // Without a body pose the curl is passed through.
+        assert_eq!(relax_hanging(None, Side::Right, 0.7), 0.7);
     }
 
     fn with_hand_height(h: f32) -> Pose {
