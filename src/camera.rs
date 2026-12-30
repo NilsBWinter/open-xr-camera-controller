@@ -121,6 +121,8 @@ pub struct Shared {
     pub body_height: f32,
     /// Scale of the hands' sideways distance (1.0 = as measured).
     pub vr_width_scale: f32,
+    /// Scale of the hands' forward distance (1.0 = as measured).
+    pub vr_reach_scale: f32,
     /// Assumed delay inside the camera (before the app gets the image), in
     /// milliseconds; added to the measured processing time for prediction.
     pub vr_prediction_ms: f32,
@@ -277,6 +279,13 @@ fn capture_loop(
     let mut vr: Option<VrSender> = None;
     // Kept while VR output is switched off and on: holds the calibration.
     let mut placer = HandPlacer::with_log();
+    // The last calibration: without it, the default arm lengths give a
+    // reach that barely moves forward (log 2026-12-30).
+    let saved_arms = crate::settings::load_vr_arms().is_some_and(|a| placer.set_arms(a));
+    if saved_arms {
+        shared.lock().unwrap().vr_calibration =
+            Some("Calibrated (arm lengths from the last time)".to_string());
+    }
     let mut guide = PlacementGuide::default();
     let mut wrists = crate::vr::WristGuard::default();
     let mut signal_log = SignalLog::from_env();
@@ -426,6 +435,7 @@ fn capture_loop(
                 }
                 Some(CalibrationEvent::Done(m)) => {
                     s.vr_calibration = Some(m);
+                    crate::settings::save_vr_arms(placer.arms());
                     save_facing = true;
                 }
                 None => {}
@@ -435,8 +445,21 @@ fn capture_loop(
             } else {
                 1.75
             };
+            let hand_wrists = std::array::from_fn(|i| {
+                hands
+                    .iter()
+                    .find(|h| h.side as usize == i && h.found())
+                    .map(|h| h.landmarks[crate::hand::landmark::WRIST])
+            });
             let positions = pose.as_ref().map_or([None; 2], |p| {
-                placer.place(&wrists.check(p, dt), body_height, s.vr_width_scale)
+                let p = wrists.check(p, dt);
+                placer.place(
+                    &p,
+                    hand_wrists,
+                    body_height,
+                    s.vr_width_scale,
+                    s.vr_reach_scale,
+                )
             });
             s.vr_hands = positions;
             let shapes = std::array::from_fn(|i| {
@@ -581,7 +604,14 @@ impl SignalLog {
                 header.push(format!("palm turn raw {side} (deg/s)"));
                 header.push(format!("palm turn sent {side} (deg/s)"));
             }
+            for side in ["L", "R"] {
+                header.push(format!("hand-pose wrist gap {side} (bu)"));
+            }
             header.extend(Self::JOINTS.iter().map(|j| format!("score {j:?}")));
+            for j in Self::JOINTS {
+                header.push(format!("x {j:?}"));
+                header.push(format!("y {j:?}"));
+            }
             let _ = writeln!(self.out, "{}", header.join(","));
         }
         let mut row = vec![format!("{:.3}", self.start.elapsed().as_secs_f32())];
@@ -655,11 +685,30 @@ impl SignalLog {
             row.push(fmt(raw));
             row.push(fmt(sent_turn.map(|t| t[i])));
         }
+        for side in [Side::Left, Side::Right] {
+            // How far the hand model's wrist is from the pose's, to tune
+            // `vr::HAND_WRIST_*` (logged whatever the pose wrist's score).
+            let gap = pose
+                .zip(hands.iter().find(|h| h.side == side && h.found()))
+                .and_then(|(p, h)| {
+                    let w = p.joint(match side {
+                        Side::Left => Joint::LeftWrist,
+                        Side::Right => Joint::RightWrist,
+                    });
+                    let (x, y) = h.landmarks[crate::hand::landmark::WRIST];
+                    Some((w.x - x).hypot(w.y - y) / body_unit(p)?)
+                });
+            row.push(fmt(gap));
+        }
         row.extend(
             Self::JOINTS
                 .iter()
                 .map(|&j| fmt(pose.map(|p| p.joint(j).score))),
         );
+        for j in Self::JOINTS {
+            row.push(fmt(pose.map(|p| p.joint(j).x)));
+            row.push(fmt(pose.map(|p| p.joint(j).y)));
+        }
         let _ = writeln!(self.out, "{}", row.join(","));
     }
 }
