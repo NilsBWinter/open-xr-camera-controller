@@ -14,6 +14,7 @@ const VR_REACH_SCALE_FILE: &str = "vr-reach-scale";
 const VR_PREDICTION_FILE: &str = "vr-prediction-ms";
 const VR_SMOOTHING_FILE: &str = "vr-smoothing";
 const VR_ARMS_FILE: &str = "vr-arms";
+const VR_VOICE_FILE: &str = "vr-voice";
 
 pub fn config_dir() -> Option<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
@@ -93,6 +94,15 @@ pub fn load_vr_smoothing() -> Option<f32> {
 
 pub fn save_vr_smoothing(value: f32) {
     save(VR_SMOOTHING_FILE, &format!("{value:.2}"));
+}
+
+/// Whether the VR hints are spoken, if saved.
+pub fn load_vr_voice() -> Option<bool> {
+    load(VR_VOICE_FILE)?.parse().ok()
+}
+
+pub fn save_vr_voice(on: bool) {
+    save(VR_VOICE_FILE, &on.to_string());
 }
 
 /// The calibrated arm segments per side, `[upper arm, forearm]` in body

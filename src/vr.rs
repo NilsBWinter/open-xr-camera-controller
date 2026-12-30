@@ -29,6 +29,7 @@ use crate::pose::{Joint, Keypoint, MIN_SCORE, Pose};
 use crate::quat::{self, Quat};
 use crate::signals::body_unit;
 use crate::smoothing::{self, OneEuro, SmoothingConfig};
+use crate::voice::CalibrationPhase;
 
 /// Must match `vr-driver/src/driver.cpp`.
 pub const PORT: u16 = 41700;
@@ -476,6 +477,19 @@ impl HandPlacer {
             elapsed: 0.0,
             samples: Default::default(),
         });
+    }
+
+    /// Where a running calibration is, for the voice hints.
+    pub fn calibration_phase(&self) -> Option<CalibrationPhase> {
+        let c = self.calibration.as_ref()?;
+        let left = CALIBRATION_COUNTDOWN - c.elapsed;
+        Some(if !c.placed {
+            CalibrationPhase::Waiting
+        } else if left > 0.0 {
+            CalibrationPhase::Countdown(left.ceil() as u32)
+        } else {
+            CalibrationPhase::Measuring
+        })
     }
 
     /// Advances a running calibration by `dt` seconds with the newest pose.

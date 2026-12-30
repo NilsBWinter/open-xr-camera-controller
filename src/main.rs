@@ -12,6 +12,7 @@ mod quat;
 mod settings;
 mod signals;
 mod smoothing;
+mod voice;
 mod vr;
 
 use angles::{AngleKind, Side};
@@ -79,6 +80,7 @@ struct App {
     /// Assumed camera delay for VR prediction, milliseconds.
     vr_prediction_ms: f32,
     vr_smoothing: f32,
+    vr_voice: bool,
     /// "Face camera" was clicked; handed to the worker once.
     vr_calibrate: bool,
     /// Active body → controller mapping (sent to the worker on camera start
@@ -180,6 +182,7 @@ impl App {
             vr_reach_scale: settings::load_vr_reach_scale().unwrap_or(vr::DEFAULT_REACH_SCALE),
             vr_prediction_ms: settings::load_vr_prediction_ms().unwrap_or(50.0),
             vr_smoothing: settings::load_vr_smoothing().unwrap_or(vr::DEFAULT_SMOOTHING),
+            vr_voice: settings::load_vr_voice().unwrap_or(true),
             vr_calibrate: false,
             bindings: default_bindings(),
             profiles: profile::list(),
@@ -478,6 +481,7 @@ impl App {
             s.vr_reach_scale = self.vr_reach_scale;
             s.vr_prediction_ms = self.vr_prediction_ms;
             s.vr_smoothing = self.vr_smoothing;
+            s.vr_voice = self.vr_voice;
             s.vr_calibrate |= std::mem::take(&mut self.vr_calibrate);
             s.latest.take()
         }) else {
@@ -653,6 +657,17 @@ impl eframe::App for App {
                     if smoothing.changed() {
                         self.vr_smoothing = percent / 100.0;
                         settings::save_vr_smoothing(self.vr_smoothing);
+                    }
+                    if ui
+                        .checkbox(&mut self.vr_voice, "🔊 Voice")
+                        .on_hover_text(
+                            "Speaks the placement hints (\"step back\", \"turn a bit to your \
+                             left\") and the calibration countdown, for when you wear the \
+                             headset. Uses spd-say (speech-dispatcher)",
+                        )
+                        .changed()
+                    {
+                        settings::save_vr_voice(self.vr_voice);
                     }
                     if ui
                         .button("Calibrate")
