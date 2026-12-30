@@ -5,6 +5,7 @@ mod gamepad;
 mod hand;
 mod mapping;
 mod motion;
+mod placement;
 mod pose;
 mod profile;
 mod quat;
@@ -56,6 +57,8 @@ struct App {
     pose: Option<Pose>,
     raw_pose: Option<Pose>,
     hands: Vec<Hand>,
+    /// Placement guide checks while VR output is on.
+    placement: Option<placement::Placement>,
     show_skeleton: bool,
     show_angles: bool,
     /// Draw the unfiltered model output instead of the smoothed pose.
@@ -162,6 +165,7 @@ impl App {
             pose: None,
             raw_pose: None,
             hands: Vec::new(),
+            placement: None,
             show_skeleton: true,
             show_angles: true,
             show_raw: false,
@@ -484,6 +488,7 @@ impl App {
         self.pose = frame.pose;
         self.raw_pose = frame.raw_pose;
         self.hands = frame.hands;
+        self.placement = frame.placement;
         self.controls = frame.controls;
         if self.readout_at.elapsed() >= READOUT_INTERVAL {
             self.readout_at = std::time::Instant::now();
@@ -609,7 +614,8 @@ impl eframe::App for App {
                     if ui
                         .button("Calibrate")
                         .on_hover_text(
-                            "Click, then within 7 s stand facing the camera (headset on) \
+                            "Click, then follow the placement hints on the video until all \
+                             three are green; 3 s later stand facing the camera (headset on) \
                              with both arms stretched out sideways for a second: measures \
                              your arm lengths and saves which way \"toward the camera\" is",
                         )
@@ -740,6 +746,9 @@ impl eframe::App for App {
                         for hand in &self.hands {
                             draw_hand(&ui.painter().with_clip_rect(rect), hand, rect, scale);
                         }
+                    }
+                    if let Some(placement) = &self.placement {
+                        draw_placement(&ui.painter().with_clip_rect(rect), placement, rect);
                     }
                     if self.show_angles {
                         draw_angle_labels(
@@ -1351,6 +1360,36 @@ fn draw_hand(painter: &egui::Painter, hand: &Hand, rect: Rect, scale: f32) {
 }
 
 /// Draws bones and joints of `pose` over the image shown in `rect`.
+/// The placement guide on the video: the band to stand in (shoulders'
+/// midpoint) and the three checks, green when good, else the hint in red.
+fn draw_placement(painter: &egui::Painter, placement: &placement::Placement, rect: Rect) {
+    let green = Color32::from_rgb(60, 220, 90);
+    let red = Color32::from_rgb(255, 80, 80);
+    let half = placement::MAX_OFF_CENTER * rect.width();
+    let band = if placement.centered.is_none() { green } else { red };
+    for x in [rect.center().x - half, rect.center().x + half] {
+        painter.vline(x, rect.y_range(), Stroke::new(1.0, band.gamma_multiply(0.6)));
+    }
+    let checks = [
+        ("Distance", placement.distance),
+        ("Centered", placement.centered),
+        ("Facing", placement.square),
+    ];
+    let font = egui::FontId::proportional(16.0);
+    let mut pos = rect.min + egui::vec2(10.0, 10.0);
+    for (name, hint) in checks {
+        let (text, color) = match hint {
+            None => (format!("✔ {name}"), green),
+            Some(h) => (format!("✖ {name}: {h}"), red),
+        };
+        let galley = painter.layout_no_wrap(text, font.clone(), color);
+        let bg = Rect::from_min_size(pos, galley.size()).expand(3.0);
+        painter.rect_filled(bg, 3.0, Color32::from_black_alpha(160));
+        painter.galley(pos, galley, color);
+        pos.y += 24.0;
+    }
+}
+
 fn draw_skeleton(painter: &egui::Painter, pose: &Pose, rect: Rect, scale: f32) {
     let to_screen = |x: f32, y: f32| Pos2::new(rect.min.x + x * scale, rect.min.y + y * scale);
     for (a, b) in BONES {

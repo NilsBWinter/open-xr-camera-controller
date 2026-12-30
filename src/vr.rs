@@ -45,10 +45,11 @@ const HEAD_ABOVE_SHOULDERS_PER_HEIGHT: f32 = 0.11;
 /// calibrated, between MoveNet's keypoints (shorter than anatomy tables
 /// say): measured with arms hanging and in a T-pose, 2026-12-21.
 const DEFAULT_ARM: [f32; 2] = [0.50, 0.47];
-/// Calibration: time to get into the T-pose after the click (a headset
-/// wearer can't see the screen), then how long to measure, at most how long
-/// to wait for enough T-pose frames, and how many are enough per side.
-const CALIBRATION_COUNTDOWN: f32 = 7.0;
+/// Calibration: time to get into the T-pose once the placement guide is
+/// ready (the person already stands in place; it was 7 s from the click
+/// before the guide), then how long to measure, at most how long to wait
+/// for enough T-pose frames, and how many are enough per side.
+const CALIBRATION_COUNTDOWN: f32 = 3.0;
 const CALIBRATION_MEASURE: f32 = 1.0;
 const CALIBRATION_TIMEOUT: f32 = 4.0;
 const CALIBRATION_MIN_SAMPLES: usize = 10;
@@ -160,7 +161,9 @@ pub struct HandPlacer {
 
 /// A T-pose calibration in progress.
 struct Calibration {
-    /// Seconds since the click.
+    /// Whether the placement guide was ready; the countdown starts then.
+    placed: bool,
+    /// Seconds since the placement was ready.
     elapsed: f32,
     /// Seen [upper arm, forearm] lengths per side, body units.
     samples: [[Vec<f32>; 2]; 2],
@@ -338,18 +341,33 @@ impl HandPlacer {
         depth(arm[0], seen(shoulder, elbow)) + depth(arm[1], seen(elbow, wrist))
     }
 
-    /// Starts (or restarts) a T-pose calibration: countdown, then measuring.
+    /// Starts (or restarts) a T-pose calibration: waiting for a good
+    /// placement, countdown, then measuring.
     pub fn start_calibration(&mut self) {
         self.calibration = Some(Calibration {
+            placed: false,
             elapsed: 0.0,
             samples: Default::default(),
         });
     }
 
     /// Advances a running calibration by `dt` seconds with the newest pose.
+    /// `waiting` is the placement guide's hint while it isn't ready (None =
+    /// ready); until it is ready once, the countdown doesn't start.
     /// Returns what to show (and, when done, to save the facing direction).
-    pub fn calibrate(&mut self, pose: Option<&Pose>, dt: f32) -> Option<CalibrationEvent> {
+    pub fn calibrate(
+        &mut self,
+        pose: Option<&Pose>,
+        dt: f32,
+        waiting: Option<&str>,
+    ) -> Option<CalibrationEvent> {
         let c = self.calibration.as_mut()?;
+        if !c.placed {
+            if let Some(hint) = waiting {
+                return Some(CalibrationEvent::Progress(format!("Calibration: {hint}")));
+            }
+            c.placed = true;
+        }
         c.elapsed += dt;
         let measuring = c.elapsed - CALIBRATION_COUNTDOWN;
         if measuring < 0.0 {
@@ -751,20 +769,20 @@ mod tests {
     #[test]
     fn calibration_measures_the_arms_in_a_t_pose() {
         let mut placer = HandPlacer::default();
-        assert_eq!(placer.calibrate(Some(&t_pose()), 0.1), None, "not started");
+        assert_eq!(placer.calibrate(Some(&t_pose()), 0.1, None), None, "not started");
         placer.start_calibration();
         // Countdown: a T-pose now doesn't count yet.
-        let first = placer.calibrate(Some(&standing()), 0.1);
+        let first = placer.calibrate(Some(&standing()), 0.1, None);
         assert!(
-            matches!(&first, Some(CalibrationEvent::Progress(m)) if m.contains("in 7 s")),
+            matches!(&first, Some(CalibrationEvent::Progress(m)) if m.contains("in 3 s")),
             "{first:?}"
         );
-        for _ in 0..68 {
-            placer.calibrate(Some(&standing()), 0.1);
+        for _ in 0..28 {
+            placer.calibrate(Some(&standing()), 0.1, None);
         }
         let mut done = None;
         for _ in 0..30 {
-            match placer.calibrate(Some(&t_pose()), 0.1) {
+            match placer.calibrate(Some(&t_pose()), 0.1, None) {
                 Some(CalibrationEvent::Progress(_)) => {}
                 other => {
                     done = other;
@@ -777,7 +795,23 @@ mod tests {
             assert!((placer.arms[side][0] - 0.55).abs() < 1e-4);
             assert!((placer.arms[side][1] - 0.5).abs() < 1e-4);
         }
-        assert_eq!(placer.calibrate(Some(&t_pose()), 0.1), None, "finished");
+        assert_eq!(placer.calibrate(Some(&t_pose()), 0.1, None), None, "finished");
+    }
+
+    #[test]
+    fn calibration_waits_for_a_good_placement() {
+        let mut placer = HandPlacer::default();
+        placer.start_calibration();
+        for _ in 0..100 {
+            let e = placer.calibrate(Some(&t_pose()), 0.1, Some("step back"));
+            assert_eq!(e, Some(CalibrationEvent::Progress("Calibration: step back".into())));
+        }
+        // Ready: the countdown starts only now.
+        let e = placer.calibrate(Some(&t_pose()), 0.1, None);
+        assert!(matches!(&e, Some(CalibrationEvent::Progress(m)) if m.contains("in 3 s")), "{e:?}");
+        // Later hints (moving into the T-pose) don't stop it.
+        let e = placer.calibrate(Some(&t_pose()), 0.1, Some("step back"));
+        assert!(matches!(&e, Some(CalibrationEvent::Progress(m)) if m.contains("T-pose")), "{e:?}");
     }
 
     #[test]
@@ -786,7 +820,7 @@ mod tests {
         placer.start_calibration();
         let mut last = None;
         for _ in 0..200 {
-            match placer.calibrate(Some(&standing()), 0.1) {
+            match placer.calibrate(Some(&standing()), 0.1, None) {
                 Some(CalibrationEvent::Progress(_)) => {}
                 other => {
                     last = other;
