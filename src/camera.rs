@@ -542,7 +542,7 @@ impl SignalLog {
         Signal::HandHeight(Side::Right),
     ];
     /// Joints whose confidence is logged.
-    const JOINTS: [Joint; 12] = [
+    const JOINTS: [Joint; 15] = [
         Joint::LeftElbow,
         Joint::RightElbow,
         Joint::LeftWrist,
@@ -555,6 +555,9 @@ impl SignalLog {
         Joint::RightKnee,
         Joint::LeftAnkle,
         Joint::RightAnkle,
+        Joint::Nose,
+        Joint::LeftEye,
+        Joint::RightEye,
     ];
 
     fn from_env() -> Option<Self> {
