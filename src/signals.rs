@@ -10,6 +10,7 @@
 use serde::Deserialize;
 
 use crate::angles::{AngleKind, Side};
+use crate::hand::Finger;
 use crate::pose::{Joint, Keypoint, MIN_SCORE, Pose};
 
 /// Typical torso length (shoulder center to hip center) relative to shoulder
@@ -97,6 +98,18 @@ pub enum Signal {
     /// [`Hand::openness`]: crate::hand::Hand::openness
     /// [`Mapper`]: crate::mapping::Mapper
     HandOpen(Side),
+    /// How bent one finger is, from the hand model's 3D landmarks: 0
+    /// straight .. 1 fully bent, see [`Hand::finger_curls`]. For VR triggers.
+    /// Like [`Signal::HandOpen`], evaluated by the [`Mapper`].
+    ///
+    /// [`Hand::finger_curls`]: crate::hand::Hand::finger_curls
+    /// [`Mapper`]: crate::mapping::Mapper
+    FingerCurl(Finger, Side),
+    /// How closed the grip is: mean curl of middle, ring and little finger,
+    /// 0..1. For VR grip. Evaluated by the [`Mapper`].
+    ///
+    /// [`Mapper`]: crate::mapping::Mapper
+    GripCurl(Side),
 }
 
 impl Signal {
@@ -116,7 +129,9 @@ impl Signal {
                 Self::ArmOut(side),
                 Self::ArmRaise(side),
                 Self::HandOpen(side),
+                Self::GripCurl(side),
             ]);
+            all.extend(Finger::ALL.map(|f| Self::FingerCurl(f, side)));
         }
         all.extend([
             Self::BothArmsRaised,
@@ -152,6 +167,8 @@ impl Signal {
             Self::ArmOut(s) => format!("arm_out.{}", side(s)),
             Self::ArmRaise(s) => format!("arm_raise.{}", side(s)),
             Self::HandOpen(s) => format!("hand_open.{}", side(s)),
+            Self::FingerCurl(f, s) => format!("finger_curl.{}.{}", f.key(), side(s)),
+            Self::GripCurl(s) => format!("grip_curl.{}", side(s)),
             Self::BothArmsRaised => "both_arms_raised".into(),
             Self::ArmsCrossed => "arms_crossed".into(),
             Self::BodyX => "body_x".into(),
@@ -187,6 +204,8 @@ impl Signal {
             Self::ShoulderHeight => "Shoulder height".into(),
             Self::Lean => "Lean sideways".into(),
             Self::HandOpen(s) => format!("Hand open ({})", side(s)),
+            Self::FingerCurl(f, s) => format!("{} curl ({})", f.name(), side(s)),
+            Self::GripCurl(s) => format!("Grip curl ({})", side(s)),
         }
     }
 
@@ -204,7 +223,12 @@ impl Signal {
     pub fn unit(self) -> &'static str {
         match self {
             Self::Angle(..) | Self::KneesAngle | Self::ArmRaise(_) | Self::BothArmsRaised => "°",
-            Self::ArmOut(_) | Self::BodyX | Self::HeadX | Self::Squat => "",
+            Self::ArmOut(_)
+            | Self::BodyX
+            | Self::HeadX
+            | Self::Squat
+            | Self::FingerCurl(..)
+            | Self::GripCurl(_) => "",
             Self::ShoulderHeight => " sw",
             Self::HandOpen(_) => " pl",
             _ => " bu",
@@ -271,8 +295,9 @@ impl Signal {
                 };
                 frame_x(pose, x)
             }
-            Self::Jump => None,        // stateful: see `motion::FloorTracker`
-            Self::HandOpen(_) => None, // from the hand model, see `Mapper::update`
+            Self::Jump => None, // stateful: see `motion::FloorTracker`
+            // From the hand model, see `Mapper::update`.
+            Self::HandOpen(_) | Self::FingerCurl(..) | Self::GripCurl(_) => None,
             Self::ShoulderHeight => {
                 let (l, r) = (
                     visible(pose, Joint::LeftShoulder)?,

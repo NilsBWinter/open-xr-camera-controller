@@ -429,7 +429,8 @@ fn capture_loop(
                     })
             });
             let latency = now.elapsed().as_secs_f32() + s.vr_prediction_ms / 1000.0;
-            if let Err(e) = v.send(positions, shapes, save_facing, dt, latency) {
+            let inputs = crate::vr::vr_inputs(&mapper.bindings, &controls);
+            if let Err(e) = v.send(positions, shapes, inputs, save_facing, dt, latency) {
                 s.vr_status = Some(format!("VR error: {e:#}"));
                 vr = None;
             }
@@ -537,6 +538,11 @@ impl SignalLog {
             for side in ["left", "right"] {
                 header.push(format!("hand presence {side}"));
                 header.push(format!("hand openness {side}"));
+                header.push(format!("index joints {side}"));
+                header.push(format!("index reach {side}"));
+                header.push(format!("grip joints {side}"));
+                header.push(format!("grip reach {side}"));
+                header.push(format!("palm facing {side}"));
             }
             header.extend(Self::JOINTS.iter().map(|j| format!("score {j:?}")));
             let _ = writeln!(self.out, "{}", header.join(","));
@@ -572,6 +578,14 @@ impl SignalLog {
             let hand = hands.iter().find(|h| h.side == side);
             row.push(fmt(hand.map(|h| h.presence)));
             row.push(fmt(hand.and_then(Hand::openness)));
+            // Raw per-frame curl parts (unsmoothed), to tune the blend.
+            let parts = hand.map(Hand::curl_parts);
+            let grip = |c: [f32; 5]| (c[2] + c[3] + c[4]) / 3.0;
+            row.push(fmt(parts.map(|p| p.0[1])));
+            row.push(fmt(parts.and_then(|p| p.1).map(|r| r[1])));
+            row.push(fmt(parts.map(|p| grip(p.0))));
+            row.push(fmt(parts.and_then(|p| p.1).map(grip)));
+            row.push(fmt(parts.map(|p| p.2)));
         }
         row.extend(
             Self::JOINTS

@@ -1,5 +1,6 @@
 //! Mapping profiles: named sets of bindings, so each game can have its own
-//! mapping. "Default" is built in ([`default_bindings`]); others are TOML
+//! mapping. "Default" (gamepad, [`default_bindings`]) and "VR" (VR
+//! controllers, [`vr_bindings`]) are built in and read-only; others are TOML
 //! files in `$XDG_CONFIG_HOME/open-xr-camera-controller/profiles/`, edited
 //! by hand for now (format: see [`to_toml`] and [`Binding`]).
 
@@ -8,24 +9,41 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
-use crate::mapping::{Binding, ControlKind, Target, default_bindings};
+use crate::mapping::{Binding, ControlKind, Target, default_bindings, vr_bindings};
 use crate::settings;
 use crate::signals::Signal;
 
 pub const BUILT_IN: &str = "Default";
+pub const BUILT_IN_VR: &str = "VR";
+/// The built-in presets, in picker order.
+const BUILT_INS: [&str; 2] = [BUILT_IN, BUILT_IN_VR];
+
+/// The bindings of a built-in preset (the gamepad default for unknown names).
+fn built_in_bindings(name: &str) -> Vec<Binding> {
+    if name == BUILT_IN_VR {
+        vr_bindings()
+    } else {
+        default_bindings()
+    }
+}
 
 /// A profile the user can pick.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProfileEntry {
     pub name: String,
-    /// `None` for the built-in default.
+    /// `None` for a built-in preset.
     pub path: Option<PathBuf>,
 }
 
 impl ProfileEntry {
+    /// The built-in gamepad default.
     pub fn built_in() -> Self {
+        Self::built_in_named(BUILT_IN)
+    }
+
+    fn built_in_named(name: &str) -> Self {
         Self {
-            name: BUILT_IN.into(),
+            name: name.into(),
             path: None,
         }
     }
@@ -35,7 +53,7 @@ pub fn profiles_dir() -> Option<PathBuf> {
     settings::config_dir().map(|d| d.join("profiles"))
 }
 
-/// The built-in default, then every `*.toml` in the profiles folder by name.
+/// The built-in presets, then every `*.toml` in the profiles folder by name.
 pub fn list() -> Vec<ProfileEntry> {
     let mut files: Vec<ProfileEntry> = profiles_dir()
         .and_then(|dir| std::fs::read_dir(dir).ok())
@@ -52,7 +70,10 @@ pub fn list() -> Vec<ProfileEntry> {
         })
         .collect();
     files.sort_by_key(|p| p.name.to_lowercase());
-    let mut all = vec![ProfileEntry::built_in()];
+    let mut all: Vec<ProfileEntry> = BUILT_INS
+        .iter()
+        .map(|n| ProfileEntry::built_in_named(n))
+        .collect();
     all.extend(files);
     all
 }
@@ -75,7 +96,7 @@ pub fn parse(text: &str) -> Result<Vec<Binding>> {
 
 pub fn load(entry: &ProfileEntry) -> Result<Vec<Binding>> {
     let Some(path) = &entry.path else {
-        return Ok(default_bindings());
+        return Ok(built_in_bindings(&entry.name));
     };
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -88,9 +109,9 @@ pub fn to_toml(bindings: &[Binding], description: &str) -> String {
     let targets: Vec<&str> = Target::ALL.iter().map(|t| t.key()).collect();
     let mut out = String::from(
         "# Open XR Camera Controller mapping profile.\n\
-         # Each [[binding]] lets one body signal drive one gamepad control:\n\
+         # Each [[binding]] lets one body signal drive one gamepad or VR control:\n\
          #   signal = which body measurement (list below)\n\
-         #   target = which gamepad control (list below)\n\
+         #   target = which gamepad or VR controller input (list below)\n\
          #   button = { on = .., off = .., hold = seconds }\n\
          #            pressed when the signal reaches `on`, released when it passes `off`\n\
          #            (on > off: high values press, on < off: low values press);\n\
@@ -208,11 +229,12 @@ pub fn delete(entry: &ProfileEntry) -> Result<()> {
     std::fs::remove_file(path).with_context(|| format!("deleting {}", path.display()))
 }
 
-/// The original values for a binding: the built-in binding with the same
-/// signal and target, if there is one.
+/// The original values for a binding: the built-in binding (from any
+/// built-in preset) with the same signal and target, if there is one.
 pub fn original_kind(binding: &Binding) -> Option<ControlKind> {
-    default_bindings()
-        .into_iter()
+    BUILT_INS
+        .iter()
+        .flat_map(|n| built_in_bindings(n))
         .find(|b| b.signal == binding.signal && b.target == binding.target)
         .map(|b| b.kind)
 }
@@ -305,6 +327,32 @@ mod tests {
         // Renaming the built-in to its own name is still refused (no file).
         let built_in = ProfileEntry::built_in();
         assert!(validate_name("Default", Some(&built_in)).is_err());
+        assert!(
+            validate_name("vr", None).is_err(),
+            "the VR preset's name too"
+        );
+    }
+
+    #[test]
+    fn the_vr_preset_is_built_in_and_survives_toml() {
+        let vr = list().into_iter().find(|p| p.name == BUILT_IN_VR).unwrap();
+        assert!(vr.path.is_none());
+        let bindings = load(&vr).unwrap();
+        assert_eq!(bindings, vr_bindings());
+        assert!(bindings.iter().all(|b| b.target.is_vr()));
+        assert_eq!(parse(&to_toml(&bindings, "")).unwrap(), bindings);
+        assert_eq!(original_kind(&bindings[0]), Some(bindings[0].kind));
+    }
+
+    #[test]
+    fn every_target_key_parses_back() {
+        for t in Target::ALL {
+            let text = format!(
+                "[[binding]]\nsignal = \"jump\"\ntarget = \"{}\"\nbutton = {{ on = 1, off = 0 }}",
+                t.key()
+            );
+            assert_eq!(parse(&text).unwrap()[0].target, t, "{}", t.key());
+        }
     }
 
     #[test]

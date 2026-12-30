@@ -24,6 +24,7 @@ use std::net::UdpSocket;
 use anyhow::{Context, Result};
 
 use crate::angles::Side;
+use crate::mapping::{Binding, ControlState, Target};
 use crate::pose::{Joint, Keypoint, MIN_SCORE, Pose};
 use crate::quat::{self, Quat};
 use crate::signals::body_unit;
@@ -31,7 +32,7 @@ use crate::signals::body_unit;
 /// Must match `vr-driver/src/driver.cpp`.
 pub const PORT: u16 = 41700;
 const MAGIC: &[u8; 4] = b"OXRC";
-const VERSION: u8 = 4;
+const VERSION: u8 = 5;
 const FLAG_CALIBRATE_FACING: u8 = 1;
 
 /// Torso length (shoulder center to hip center) per body height. Average
@@ -94,9 +95,52 @@ pub struct HandShape {
 }
 /// Per hand, when the hand model found it; index `Side as usize`.
 pub type HandShapes = [Option<HandShape>; 2];
-/// Smoothing of the finger curls and the rotation (0..1, share of the
-/// newest value).
-const CURL_SMOOTHING: f32 = 0.5;
+
+/// The inputs of one virtual Index controller, from the mapping.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VrInputs {
+    /// 0..1.
+    pub trigger: f32,
+    pub grip: f32,
+    /// -1..1 (+ = right / forward).
+    pub stick: [f32; 2],
+    /// [`BUTTON_A`], [`BUTTON_B`], [`BUTTON_SYSTEM`], [`BUTTON_STICK`].
+    pub buttons: u8,
+}
+pub const BUTTON_A: u8 = 1;
+pub const BUTTON_B: u8 = 2;
+pub const BUTTON_SYSTEM: u8 = 4;
+pub const BUTTON_STICK: u8 = 8;
+
+/// Both controllers' inputs from the mapping's outputs (bindings to gamepad
+/// targets are ignored). Several bindings on one input: the strongest wins,
+/// buttons are pressed if any binding presses them.
+pub fn vr_inputs(bindings: &[Binding], controls: &[ControlState]) -> [VrInputs; 2] {
+    let mut out = [VrInputs::default(); 2];
+    let stronger = |cur: &mut f32, v: f32| {
+        if v.abs() > cur.abs() {
+            *cur = v;
+        }
+    };
+    for (b, c) in bindings.iter().zip(controls) {
+        let v = c.output;
+        let pressed = |bit: u8| if v > 0.5 { bit } else { 0 };
+        match b.target {
+            Target::VrTrigger(s) => stronger(&mut out[s as usize].trigger, v),
+            Target::VrGrip(s) => stronger(&mut out[s as usize].grip, v),
+            Target::VrStickX(s) => stronger(&mut out[s as usize].stick[0], v),
+            Target::VrStickY(s) => stronger(&mut out[s as usize].stick[1], v),
+            Target::VrA(s) => out[s as usize].buttons |= pressed(BUTTON_A),
+            Target::VrB(s) => out[s as usize].buttons |= pressed(BUTTON_B),
+            Target::VrSystem(s) => out[s as usize].buttons |= pressed(BUTTON_SYSTEM),
+            Target::VrStickClick(s) => out[s as usize].buttons |= pressed(BUTTON_STICK),
+            _ => {}
+        }
+    }
+    out
+}
+/// Smoothing of the rotation (0..1, share of the newest value). Finger
+/// curls come smoothed from the hand tracker.
 const ROTATION_SMOOTHING: f32 = 0.5;
 
 /// Turns poses into hand positions; measures the arm lengths in a T-pose
@@ -414,10 +458,12 @@ impl VrSender {
     /// camera". `dt` is the time since the previous call, for the velocity.
     /// `latency` (seconds) is how old the data is: from the camera taking
     /// the image to now; SteamVR predicts the hands forward by that much.
+    /// `inputs` are the controllers' buttons, trigger, grip and stick.
     pub fn send(
         &mut self,
         hands: HandPositions,
         shapes: HandShapes,
+        inputs: [VrInputs; 2],
         calibrate: bool,
         dt: f32,
         latency: f32,
@@ -427,9 +473,7 @@ impl VrSender {
             if let Some(new) = shapes[i] {
                 fresh[i] = true;
                 let smoothed = self.shapes[i].get_or_insert(new);
-                for k in 0..5 {
-                    smoothed.curls[k] += (new.curls[k] - smoothed.curls[k]) * CURL_SMOOTHING;
-                }
+                smoothed.curls = new.curls;
                 smoothed.rotation = match (smoothed.rotation, new.rotation) {
                     (Some(old), Some(new)) => Some(quat::nlerp(old, new, ROTATION_SMOOTHING)),
                     (old, new) => new.or(old),
@@ -471,7 +515,15 @@ impl VrSender {
         self.seq = self.seq.wrapping_add(1);
         let flags = if calibrate { FLAG_CALIBRATE_FACING } else { 0 };
         let shapes = std::array::from_fn(|i| self.shapes[i].filter(|_| fresh[i]));
-        let packet = encode(self.seq, flags, latency, &hands, &self.velocity, &shapes);
+        let packet = encode(
+            self.seq,
+            flags,
+            latency,
+            &hands,
+            &self.velocity,
+            &shapes,
+            &inputs,
+        );
         // Nobody listening (SteamVR closed) is fine for UDP on localhost,
         // except that Linux may report the refusal on the next send.
         match self.socket.send(&packet) {
@@ -490,6 +542,7 @@ fn encode(
     hands: &HandPositions,
     velocity: &[[f32; 3]; 2],
     shapes: &HandShapes,
+    inputs: &[VrInputs; 2],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(PACKET_SIZE);
     out.extend_from_slice(MAGIC);
@@ -498,16 +551,23 @@ fn encode(
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&seq.to_le_bytes());
     out.extend_from_slice(&latency.to_le_bytes());
-    for ((hand, vel), shape) in hands.iter().zip(velocity).zip(shapes) {
+    for (((hand, vel), shape), input) in hands.iter().zip(velocity).zip(shapes).zip(inputs) {
         let rotation = shape.and_then(|s| s.rotation);
         out.push(hand.is_some() as u8);
         out.push(shape.is_some() as u8);
         out.push(rotation.is_some() as u8);
-        out.push(0);
+        out.push(input.buttons);
         let values = hand.unwrap_or_default();
         let curls = shape.map_or([0.0; 5], |s| s.curls);
         let rotation = rotation.unwrap_or([1.0, 0.0, 0.0, 0.0]);
-        for v in values.iter().chain(vel).chain(&curls).chain(&rotation) {
+        let analog = [input.trigger, input.grip, input.stick[0], input.stick[1]];
+        for v in values
+            .iter()
+            .chain(vel)
+            .chain(&curls)
+            .chain(&rotation)
+            .chain(&analog)
+        {
             out.extend_from_slice(&v.to_le_bytes());
         }
     }
@@ -515,13 +575,21 @@ fn encode(
 }
 
 /// Header 16 bytes (magic, version, flags, reserved, seq, latency); per hand:
-/// 4 flag bytes, position, velocity, 5 curls, rotation quaternion (w, x, y, z).
-const PACKET_SIZE: usize = 16 + 2 * 64;
+/// 3 flag bytes, buttons, position, velocity, 5 curls, rotation quaternion
+/// (w, x, y, z), trigger, grip, stick x, stick y.
+const PACKET_SIZE: usize = 16 + 2 * 80;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::signals::tests::{set, standing};
+
+    const NO_INPUTS: [VrInputs; 2] = [VrInputs {
+        trigger: 0.0,
+        grip: 0.0,
+        stick: [0.0; 2],
+        buttons: 0,
+    }; 2];
 
     #[test]
     fn packet_matches_the_driver_layout() {
@@ -538,21 +606,69 @@ mod tests {
                     rotation: Some([0.5, 0.5, -0.5, 0.5]),
                 }),
             ],
+            &[
+                VrInputs::default(),
+                VrInputs {
+                    trigger: 0.25,
+                    grip: 0.75,
+                    stick: [-1.0, 0.5],
+                    buttons: BUTTON_A | BUTTON_STICK,
+                },
+            ],
         );
         assert_eq!(p.len(), PACKET_SIZE);
         assert_eq!(&p[..4], b"OXRC");
         assert_eq!((p[4], p[5]), (VERSION, 1));
         assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 7);
         assert_eq!(f32::from_le_bytes(p[12..16].try_into().unwrap()), 0.08);
-        assert_eq!(&p[16..19], [0, 0, 0], "left missing");
-        let right = 16 + 64;
+        assert_eq!(&p[16..20], [0, 0, 0, 0], "left missing, no buttons");
+        let right = 16 + 80;
         assert_eq!(&p[right..right + 3], [1, 1, 1], "right valid");
+        assert_eq!(p[right + 3], BUTTON_A | BUTTON_STICK);
         let f = |at: usize| f32::from_le_bytes(p[at..at + 4].try_into().unwrap());
         let floats = |from: usize, n: usize| (0..n).map(|k| f(from + 4 * k)).collect::<Vec<_>>();
         assert_eq!(floats(right + 4, 3), [1.0, 2.0, 3.0]);
         assert_eq!(floats(right + 16, 3), [4.0, 5.0, 6.0]);
         assert_eq!(floats(right + 28, 5), [0.1, 0.2, 0.3, 0.4, 0.5]);
         assert_eq!(floats(right + 48, 4), [0.5, 0.5, -0.5, 0.5]);
+        assert_eq!(floats(right + 64, 4), [0.25, 0.75, -1.0, 0.5]);
+    }
+
+    #[test]
+    fn vr_inputs_come_from_vr_bindings_only() {
+        use crate::mapping::ControlKind;
+        let bind = |target| Binding {
+            signal: crate::signals::Signal::Jump,
+            kind: ControlKind::Button {
+                on: 1.0,
+                off: 0.0,
+                hold: 0.0,
+            },
+            target,
+        };
+        let bindings = [
+            bind(Target::VrTrigger(Side::Right)),
+            bind(Target::VrStickY(Side::Left)),
+            bind(Target::VrStickY(Side::Left)),
+            bind(Target::VrB(Side::Left)),
+            bind(Target::A), // gamepad
+        ];
+        let out = |v: f32| ControlState {
+            signal: None,
+            output: v,
+        };
+        let inputs = vr_inputs(
+            &bindings,
+            &[out(0.7), out(0.3), out(-0.8), out(1.0), out(1.0)],
+        );
+        assert_eq!(inputs[Side::Right as usize].trigger, 0.7);
+        assert_eq!(inputs[Side::Left as usize].stick[1], -0.8, "strongest wins");
+        assert_eq!(inputs[Side::Left as usize].buttons, BUTTON_B);
+        assert_eq!(
+            inputs[Side::Right as usize].buttons,
+            0,
+            "gamepad A is not VR A"
+        );
     }
 
     /// A placer that already knows the test pose's arm lengths
@@ -736,11 +852,25 @@ mod tests {
     #[test]
     fn velocity_starts_at_zero_and_follows_movement() {
         let mut s = VrSender::new().unwrap();
-        s.send([Some([0.0; 3]), None], [None; 2], false, 0.033, 0.0)
-            .unwrap();
+        s.send(
+            [Some([0.0; 3]), None],
+            [None; 2],
+            NO_INPUTS,
+            false,
+            0.033,
+            0.0,
+        )
+        .unwrap();
         assert_eq!(s.velocity[0], [0.0; 3]);
-        s.send([Some([0.1, 0.0, 0.0]), None], [None; 2], false, 0.1, 0.0)
-            .unwrap();
+        s.send(
+            [Some([0.1, 0.0, 0.0]), None],
+            [None; 2],
+            NO_INPUTS,
+            false,
+            0.1,
+            0.0,
+        )
+        .unwrap();
         assert!((s.velocity[0][0] - 0.5).abs() < 1e-4, "{:?}", s.velocity[0]);
     }
 
@@ -748,21 +878,26 @@ mod tests {
     fn short_dropouts_keep_the_last_position_without_motion() {
         let mut s = VrSender::new().unwrap();
         let at = |x: f32| [Some([x, 0.0, 0.0]), None];
-        s.send(at(0.0), [None; 2], false, 0.1, 0.0).unwrap();
-        s.send(at(0.1), [None; 2], false, 0.1, 0.0).unwrap();
+        s.send(at(0.0), [None; 2], NO_INPUTS, false, 0.1, 0.0)
+            .unwrap();
+        s.send(at(0.1), [None; 2], NO_INPUTS, false, 0.1, 0.0)
+            .unwrap();
         assert!(s.velocity[0][0] > 0.0);
         // Lost for 0.3 s: still sent at the last position, not moving.
         for _ in 0..3 {
-            s.send([None; 2], [None; 2], false, 0.1, 0.0).unwrap();
+            s.send([None; 2], [None; 2], NO_INPUTS, false, 0.1, 0.0)
+                .unwrap();
             assert_eq!(s.last[0], Some([0.1, 0.0, 0.0]));
             assert_eq!(s.velocity[0], [0.0; 3]);
         }
         // Back: no velocity jump from the held position.
-        s.send(at(0.5), [None; 2], false, 0.1, 0.0).unwrap();
+        s.send(at(0.5), [None; 2], NO_INPUTS, false, 0.1, 0.0)
+            .unwrap();
         assert_eq!(s.velocity[0], [0.0; 3]);
         // Lost for longer than the hold: reported missing.
         for _ in 0..5 {
-            s.send([None; 2], [None; 2], false, 0.1, 0.0).unwrap();
+            s.send([None; 2], [None; 2], NO_INPUTS, false, 0.1, 0.0)
+                .unwrap();
         }
         assert_eq!(s.last[0], None);
     }
@@ -775,27 +910,43 @@ mod tests {
         };
         let turned = [0.0, 0.0, 1.0, 0.0]; // 180° about y
         let mut s = VrSender::new().unwrap();
-        s.send([None; 2], [Some(shape(0.0, None)), None], false, 0.033, 0.0)
-            .unwrap();
+        s.send(
+            [None; 2],
+            [Some(shape(0.0, None)), None],
+            NO_INPUTS,
+            false,
+            0.033,
+            0.0,
+        )
+        .unwrap();
         s.send(
             [None; 2],
             [Some(shape(1.0, Some(turned))), None],
+            NO_INPUTS,
             false,
             0.033,
             0.0,
         )
         .unwrap();
         let kept = s.shapes[0].unwrap();
-        assert_eq!(kept.curls, [CURL_SMOOTHING; 5]);
+        assert_eq!(kept.curls, [1.0; 5], "curls come smoothed already");
         assert_eq!(kept.rotation, Some(turned), "first rotation taken as is");
-        s.send([None; 2], [Some(shape(1.0, None)), None], false, 0.033, 0.0)
-            .unwrap();
+        s.send(
+            [None; 2],
+            [Some(shape(1.0, None)), None],
+            NO_INPUTS,
+            false,
+            0.033,
+            0.0,
+        )
+        .unwrap();
         assert_eq!(
             s.shapes[0].unwrap().rotation,
             Some(turned),
             "kept without a new one"
         );
-        s.send([None; 2], [None; 2], false, 0.033, 0.0).unwrap();
+        s.send([None; 2], [None; 2], NO_INPUTS, false, 0.033, 0.0)
+            .unwrap();
         assert!(s.shapes[0].is_some(), "kept while the hand is lost");
         assert_eq!(s.shapes[1], None);
     }

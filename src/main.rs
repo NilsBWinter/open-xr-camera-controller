@@ -629,7 +629,7 @@ impl eframe::App for App {
                 ui.colored_label(egui::Color32::RED, e);
             } else if let Some(w) = &self.worker {
                 let s = w.shared.lock().unwrap();
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(format!(
                         "{}   |   {:.1} fps   |   pose {:.1} ms   |   hands {:.1} ms",
                         s.status, s.fps, s.inference_ms, s.hand_ms
@@ -644,41 +644,6 @@ impl eframe::App for App {
                         ui.label(format!("|   {} corrupt frames skipped", s.skipped_frames))
                             .on_hover_text("The camera sent frames that could not be decoded; they were dropped");
                     }
-                    match &s.vr_status {
-                        Some(v) if v.contains("error") => {
-                            ui.colored_label(Color32::RED, v);
-                        }
-                        Some(v) => {
-                            ui.label("|");
-                            ui.colored_label(Color32::from_rgb(60, 220, 90), v);
-                            let forward = |h: Option<[f32; 3]>| {
-                                h.map_or("–".to_owned(), |h| format!("{:.2} m", h[2]))
-                            };
-                            ui.label(format!(
-                                "forward L {} R {}",
-                                forward(s.vr_hands[0]),
-                                forward(s.vr_hands[1])
-                            ))
-                            .on_hover_text(
-                                "Estimated distance of each hand in front of your shoulders",
-                            );
-                            match &s.vr_calibration {
-                                Some(c) if c.contains("failed") => {
-                                    ui.colored_label(Color32::RED, c);
-                                }
-                                Some(c) => {
-                                    ui.colored_label(Color32::from_rgb(230, 190, 60), c);
-                                }
-                                None => {
-                                    ui.colored_label(
-                                        Color32::from_rgb(230, 190, 60),
-                                        "not calibrated: click Calibrate",
-                                    );
-                                }
-                            }
-                        }
-                        None => {}
-                    }
                     match &s.gamepad_status {
                         Some(g) if g.contains("error") => {
                             ui.colored_label(Color32::RED, g);
@@ -690,6 +655,45 @@ impl eframe::App for App {
                         None => {}
                     }
                 });
+                // VR on its own line: calibration messages are long.
+                if s.vr_status.is_some() {
+                    ui.horizontal_wrapped(|ui| {
+                        match &s.vr_status {
+                            Some(v) if v.contains("error") => {
+                                ui.colored_label(Color32::RED, v);
+                            }
+                            Some(v) => {
+                                ui.colored_label(Color32::from_rgb(60, 220, 90), v);
+                                let forward = |h: Option<[f32; 3]>| {
+                                    h.map_or("–".to_owned(), |h| format!("{:.2} m", h[2]))
+                                };
+                                ui.label(format!(
+                                    "forward L {} R {}",
+                                    forward(s.vr_hands[0]),
+                                    forward(s.vr_hands[1])
+                                ))
+                                .on_hover_text(
+                                    "Estimated distance of each hand in front of your shoulders",
+                                );
+                                match &s.vr_calibration {
+                                    Some(c) if c.contains("failed") => {
+                                        ui.colored_label(Color32::RED, c);
+                                    }
+                                    Some(c) => {
+                                        ui.colored_label(Color32::from_rgb(230, 190, 60), c);
+                                    }
+                                    None => {
+                                        ui.colored_label(
+                                            Color32::from_rgb(230, 190, 60),
+                                            "not calibrated: click Calibrate",
+                                        );
+                                    }
+                                }
+                            }
+                            None => {}
+                        }
+                    });
+                }
             } else {
                 ui.label("No camera found");
             }
@@ -1092,10 +1096,13 @@ fn preset_label(p: &ProfileEntry) -> String {
 fn target_combo(ui: &mut egui::Ui, target: &mut Target) -> bool {
     let before = *target;
     egui::ComboBox::from_id_salt("target")
-        .width(90.0)
+        .width(110.0)
         .selected_text(target.label())
         .show_ui(ui, |ui| {
-            for t in Target::ALL {
+            for (i, t) in Target::ALL.into_iter().enumerate() {
+                if i > 0 && t.is_vr() && !Target::ALL[i - 1].is_vr() {
+                    ui.separator(); // gamepad above, VR below
+                }
                 ui.selectable_value(target, t, t.label());
             }
         });

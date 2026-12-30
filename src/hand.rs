@@ -41,6 +41,46 @@ pub mod landmark {
     pub const FINGER_TIPS: [usize; 4] = [8, 12, 16, 20];
 }
 
+/// A finger, in the order of [`Hand::finger_curls`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Finger {
+    Thumb,
+    Index,
+    Middle,
+    Ring,
+    Little,
+}
+
+impl Finger {
+    pub const ALL: [Finger; 5] = [
+        Self::Thumb,
+        Self::Index,
+        Self::Middle,
+        Self::Ring,
+        Self::Little,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Thumb => "thumb",
+            Self::Index => "index",
+            Self::Middle => "middle",
+            Self::Ring => "ring",
+            Self::Little => "little",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Thumb => "Thumb",
+            Self::Index => "Index finger",
+            Self::Middle => "Middle finger",
+            Self::Ring => "Ring finger",
+            Self::Little => "Little finger",
+        }
+    }
+}
+
 /// Landmarks of each finger from its base to its tip: thumb, index, middle,
 /// ring, little finger. The wrist comes before each chain.
 const FINGER_CHAINS: [[usize; 4]; 5] = [
@@ -55,6 +95,20 @@ const FINGER_CHAINS: [[usize; 4]; 5] = [
 /// middle, end joint); the thumb at 2 (its base joint barely moves).
 const CURL_OPEN_DEG: [f32; 5] = [15.0, 20.0, 20.0, 20.0, 20.0];
 const CURL_FIST_DEG: [f32; 5] = [110.0, 220.0, 220.0, 220.0, 220.0];
+/// How far a fingertip reaches past its knuckle along the palm in the image
+/// (wrist → middle knuckle = 1), for a straight finger and a fist: 2D curl 0
+/// and 1. A finger curling toward the camera folds back over the palm in the
+/// image, which the model's depth guess misses (2026-12-30: an index pull
+/// was only seen with the hand held sideways).
+const REACH_OPEN: f32 = 0.75;
+const REACH_FIST: f32 = 0.0;
+/// Smoothing of the finger curls between frames (share of the newest
+/// value). The model's per-frame curls jump, most with hanging hands (log
+/// 2026-12-21: 0.04..1.0 within a second), which made the VR trigger twitch.
+const CURL_SMOOTHING: f32 = 0.4;
+/// Two found hands whose wrists are closer than this many palm lengths are
+/// the same hand found twice (both crops drifted onto it, log 2026-12-21).
+const SAME_HAND_PALMS: f32 = 0.5;
 
 /// Pairs of landmarks connected by a line, for drawing.
 pub const HAND_BONES: [(usize, usize); 21] = [
@@ -254,6 +308,9 @@ pub struct Hand {
     pub landmarks: [(f32, f32); NUM_LANDMARKS],
     /// 3D landmarks in meters around the hand's center (camera axes).
     pub world: [[f32; 3]; NUM_LANDMARKS],
+    /// Finger curls, smoothed over frames by the [`HandTracker`]; see
+    /// [`Hand::finger_curls`].
+    curls: [f32; 5],
     /// Model confidence that the crop contains a hand, 0..1.
     pub presence: f32,
 }
@@ -304,10 +361,73 @@ impl Hand {
         Some(quat::from_columns(frame))
     }
 
-    /// How bent each finger is, 0 (straight) .. 1 (fist), thumb first. From
-    /// the joint angles of the 3D world landmarks, so it doesn't depend on
-    /// the distance or on which way the hand faces the camera.
+    /// How closed the grip is: the mean curl of the middle, ring and little
+    /// finger (the fingers around a controller's handle), 0..1.
+    pub fn grip_curl(&self) -> f32 {
+        let c = self.finger_curls();
+        (c[Finger::Middle as usize] + c[Finger::Ring as usize] + c[Finger::Little as usize]) / 3.0
+    }
+
+    /// How bent each finger is, 0 (straight) .. 1 (fist), thumb first,
+    /// smoothed over frames by the [`HandTracker`]. See [`Hand::measure_curls`].
     pub fn finger_curls(&self) -> [f32; 5] {
+        self.curls
+    }
+
+    /// This frame's finger curls: the 2D reach where the palm faces the
+    /// camera (the fingers then bend in depth, where the 3D landmarks are
+    /// weak), the 3D joint angles where the hand is held sideways (the
+    /// fingers bend across the image). The thumb always uses the angles.
+    fn measure_curls(&self) -> [f32; 5] {
+        let (joints, reach, facing) = self.curl_parts();
+        let Some(reach) = reach else { return joints };
+        std::array::from_fn(|f| {
+            if f == 0 {
+                joints[0]
+            } else {
+                facing * reach[f] + (1.0 - facing) * joints[f]
+            }
+        })
+    }
+
+    /// The parts of [`Hand::measure_curls`]: joint-angle curls, reach curls
+    /// (None for a degenerate palm) and how much the palm faces the camera
+    /// (0 = sideways, 1 = palm or back toward the camera). Public for the
+    /// signal log.
+    pub fn curl_parts(&self) -> ([f32; 5], Option<[f32; 5]>, f32) {
+        (self.joint_curls(), self.reach_curls(), self.palm_facing())
+    }
+
+    /// How much the palm or the back of the hand faces the camera: the depth
+    /// share of the palm's normal in the world landmarks, 0..1.
+    fn palm_facing(&self) -> f32 {
+        use landmark::*;
+        let w = &self.world;
+        quat::palm_frame(w[WRIST], w[INDEX_MCP], w[MIDDLE_MCP], w[PINKY_MCP])
+            .map_or(0.0, |[_, _, normal]| normal[2].abs())
+    }
+
+    /// Finger curls from the image landmarks: how far each fingertip still
+    /// reaches past its knuckle along the palm (see [`REACH_OPEN`]).
+    fn reach_curls(&self) -> Option<[f32; 5]> {
+        use landmark::*;
+        let lm = &self.landmarks;
+        let axis = (lm[MIDDLE_MCP].0 - lm[WRIST].0, lm[MIDDLE_MCP].1 - lm[WRIST].1);
+        let len2 = axis.0 * axis.0 + axis.1 * axis.1;
+        if len2 < 1.0 {
+            return None;
+        }
+        Some(std::array::from_fn(|finger| {
+            let [knuckle, .., tip] = FINGER_CHAINS[finger];
+            let d = (lm[tip].0 - lm[knuckle].0, lm[tip].1 - lm[knuckle].1);
+            let reach = (d.0 * axis.0 + d.1 * axis.1) / len2;
+            ((REACH_OPEN - reach) / (REACH_OPEN - REACH_FIST)).clamp(0.0, 1.0)
+        }))
+    }
+
+    /// Finger curls from the joint angles of the 3D world landmarks, so they
+    /// don't depend on the distance.
+    fn joint_curls(&self) -> [f32; 5] {
         let w = &self.world;
         let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
         let angle = |u: [f32; 3], v: [f32; 3]| {
@@ -343,6 +463,8 @@ pub struct HandTracker {
     estimator: HandEstimator,
     /// Next crop per side (index: `Side as usize`), from the last found hand.
     tracked: [Option<HandRoi>; 2],
+    /// Smoothed finger curls per side, from the found hands.
+    curls: [Option<[f32; 5]>; 2],
     /// Debug: saves the model inputs (env `OXR_HAND_CROP_DIR`).
     dump: Option<DumpDir>,
 }
@@ -352,6 +474,7 @@ impl HandTracker {
         Self {
             estimator,
             tracked: [None, None],
+            curls: [None, None],
             dump: DumpDir::from_env("OXR_HAND_CROP_DIR"),
         }
     }
@@ -409,8 +532,38 @@ impl HandTracker {
                 hands.push(h);
             }
         }
+        if let Some(side) = drop_duplicate(&mut hands) {
+            self.tracked[side as usize] = None;
+        }
+        for h in hands.iter_mut().filter(|h| h.found()) {
+            let smoothed = self.curls[h.side as usize].get_or_insert(h.curls);
+            for (s, new) in smoothed.iter_mut().zip(h.curls) {
+                *s += (new - *s) * CURL_SMOOTHING;
+            }
+            h.curls = *smoothed;
+        }
         Ok(hands)
     }
+}
+
+/// Both crops can drift onto the same hand (e.g. while the pose lost the
+/// wrists). Then the less certain one isn't a hand of its own: it is marked
+/// not found, and its side returned.
+fn drop_duplicate(hands: &mut [Hand]) -> Option<Side> {
+    let [a, b] = hands else { return None };
+    if !(a.found() && b.found()) {
+        return None;
+    }
+    let palm = dist(
+        a.landmarks[landmark::WRIST],
+        a.landmarks[landmark::MIDDLE_MCP],
+    );
+    if dist(a.landmarks[landmark::WRIST], b.landmarks[landmark::WRIST]) >= palm * SAME_HAND_PALMS {
+        return None;
+    }
+    let weaker = if a.presence < b.presence { a } else { b };
+    weaker.presence = 0.0;
+    Some(weaker.side)
 }
 
 pub struct HandEstimator {
@@ -503,13 +656,16 @@ impl HandEstimator {
         for (w, p) in world.iter_mut().zip(world_points.as_chunks::<3>().0) {
             *w = *p;
         }
-        Ok(Hand {
+        let mut hand = Hand {
             side,
             roi,
             landmarks,
             world,
+            curls: [0.0; 5],
             presence,
-        })
+        };
+        hand.curls = hand.measure_curls();
+        Ok(hand)
     }
 }
 
@@ -550,6 +706,7 @@ mod tests {
             roi: HandRoi::from_landmarks(&lm).unwrap(),
             landmarks: lm,
             world: [[0.0; 3]; NUM_LANDMARKS],
+            curls: [0.0; 5],
             presence: 1.0,
         }
     }
@@ -602,16 +759,72 @@ mod tests {
     }
 
     #[test]
+    fn a_hand_found_twice_counts_once() {
+        let mut tracker_hands = vec![hand(0.0), hand(0.0)];
+        tracker_hands[0].side = Side::Left;
+        tracker_hands[1].presence = 0.8;
+        let mut far = vec![hand(0.0), hand(0.0)];
+        far[0].side = Side::Left;
+        for lm in far[0].landmarks.iter_mut() {
+            lm.0 += 100.0; // another hand, 10 palm lengths away
+        }
+        assert_eq!(drop_duplicate(&mut tracker_hands), Some(Side::Right));
+        assert!(tracker_hands[0].found(), "the more certain one stays");
+        assert!(!tracker_hands[1].found());
+        assert_eq!(drop_duplicate(&mut far), None);
+        assert!(far.iter().all(Hand::found));
+    }
+
+    #[test]
+    fn reach_curls_see_fingers_folding_over_the_palm() {
+        // Palm 10 px; open tips reach 1.0 palm past the knuckles, fist tips
+        // fold back 0.2 palm.
+        let open = hand(0.0).reach_curls().unwrap();
+        assert!(open[1..].iter().all(|&c| c == 0.0), "{open:?}");
+        let fist = hand(1.0).reach_curls().unwrap();
+        assert!(fist[1..].iter().all(|&c| c == 1.0), "{fist:?}");
+    }
+
+    #[test]
+    fn the_blend_follows_the_palm_facing() {
+        // The image shows open fingers, the 3D angles a fist; the knuckles
+        // spread across the image (x), so the palm faces the camera.
+        let mut h = world_hand(120.0);
+        h.landmarks = hand(0.0).landmarks;
+        for (chain, x) in [(FINGER_CHAINS[1], 0.02), (FINGER_CHAINS[4], -0.02)] {
+            for i in chain {
+                h.world[i][0] = x;
+            }
+        }
+        assert_eq!(h.joint_curls()[1], 1.0);
+        // Palm toward the camera: the image counts.
+        assert!((h.palm_facing() - 1.0).abs() < 1e-4);
+        assert!(h.measure_curls()[1..].iter().all(|&c| c < 1e-4));
+        // Hand sideways, straight 3D fingers, the image shows a fist: the
+        // palm normal lies across the image, so only the angles count.
+        let mut h = world_hand(0.0);
+        h.landmarks = hand(1.0).landmarks;
+        for (chain, z) in [(FINGER_CHAINS[1], 0.02), (FINGER_CHAINS[4], -0.02)] {
+            for i in chain {
+                h.world[i][2] = z;
+            }
+        }
+        assert!(h.palm_facing() < 1e-4);
+        // (The shifted knuckles bend the 3D fingers by ~2°: curl ~0.01.)
+        assert!(h.measure_curls()[1..].iter().all(|&c| c < 0.02), "{:?}", h.measure_curls());
+    }
+
+    #[test]
     fn finger_curls_follow_the_joint_angles() {
-        let open = world_hand(0.0).finger_curls();
+        let open = world_hand(0.0).joint_curls();
         assert!(open.iter().all(|&c| c == 0.0), "{open:?}");
         // 40° at 2 joints = 80° in total, for fingers and thumb alike.
-        let bent = world_hand(40.0).finger_curls();
+        let bent = world_hand(40.0).joint_curls();
         let finger = (80.0 - CURL_OPEN_DEG[1]) / (CURL_FIST_DEG[1] - CURL_OPEN_DEG[1]);
         assert!((bent[1] - finger).abs() < 1e-3, "{bent:?}");
         let thumb = (80.0 - CURL_OPEN_DEG[0]) / (CURL_FIST_DEG[0] - CURL_OPEN_DEG[0]);
         assert!((bent[0] - thumb).abs() < 1e-3, "{bent:?}");
-        let fist = world_hand(120.0).finger_curls();
+        let fist = world_hand(120.0).joint_curls();
         assert!(fist.iter().all(|&c| c == 1.0), "{fist:?}");
     }
 
