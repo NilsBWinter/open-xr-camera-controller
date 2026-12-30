@@ -7,7 +7,12 @@
 //! That keeps the estimate at ground level while a foot is lifted, and still
 //! adapts when the person moves closer to or away from the camera.
 //!
+//! It also detects steps in place for [`Signal::Walk`]: one foot lifted
+//! above its floor and put down again at the same spot, the other foot
+//! down meanwhile.
+//!
 //! [`Signal::Jump`]: crate::signals::Signal::Jump
+//! [`Signal::Walk`]: crate::signals::Signal::Walk
 
 use crate::pose::{Joint, Pose};
 use crate::signals::{body_unit, visible};
@@ -41,6 +46,17 @@ const REST_DOWN: f32 = 10.0;
 /// so they only confirm "feet off the floor"; the shoulders measure height.
 /// (Ankle noise while standing reached 0.07, real jumps 0.10–0.12.)
 const FEET_GATE: f32 = 0.07;
+/// A foot is lifted above this (body units over its floor) and down again
+/// below `STEP_DOWN`. Above the ankle noise of a standing person (0.07).
+const STEP_UP: f32 = 0.12;
+const STEP_DOWN: f32 = 0.05;
+/// A foot that lands farther than this (body units, sideways in the image)
+/// from where it lifted made a side step, not a step in place.
+const MAX_STEP_SHIFT: f32 = 0.3;
+/// Walking stays full this long after a step (s), then ramps down over
+/// `WALK_RAMP`. Marching in place takes ~2 steps/s, so it stays full.
+const WALK_HOLD: f32 = 0.7;
+const WALK_RAMP: f32 = 0.3;
 
 #[derive(Debug, Default)]
 pub struct FloorTracker {
@@ -50,12 +66,20 @@ pub struct FloorTracker {
     missing_for: f32,
     /// Resting shoulder level (image y of the shoulder center).
     shoulder_rest: Option<f32>,
+    /// Per foot: the image x (body units) where it lifted, while lifted.
+    lifted: [Option<f32>; 2],
+    /// Seconds since the last step in place.
+    since_step: Option<f32>,
 }
 
 impl FloorTracker {
     /// Feeds one frame. `dt` is the time since the previous one in seconds.
     pub fn update(&mut self, pose: Option<&Pose>, dt: f32) {
+        if let Some(t) = &mut self.since_step {
+            *t += dt;
+        }
         let Some(ankles) = pose.and_then(ankles) else {
+            self.lifted = [None, None];
             self.missing_for += dt;
             if self.missing_for > FORGET_AFTER {
                 self.floor = [None, None];
@@ -77,6 +101,7 @@ impl FloorTracker {
             });
         }
         let Some(pose) = pose else { return };
+        self.detect_steps(pose);
         let shoulders = shoulder_y(pose);
         let feet_down = self.feet_rise(pose).is_none_or(|r| r < FEET_GATE);
         self.shoulder_rest = match (self.shoulder_rest, shoulders) {
@@ -115,6 +140,51 @@ impl FloorTracker {
 }
 
 impl FloorTracker {
+    /// Updates the step detection with one frame (floor already updated).
+    fn detect_steps(&mut self, pose: &Pose) {
+        let (Some(unit), Some(feet)) = (body_unit(pose), ankle_points(pose)) else {
+            self.lifted = [None, None];
+            return;
+        };
+        let rise = |k: usize| self.floor[k].map(|f| (f - feet[k].1) / unit);
+        let rises = [rise(0), rise(1)];
+        if rises.iter().all(|r| r.is_some_and(|r| r > STEP_DOWN)) {
+            self.lifted = [None, None]; // both feet up: a jump, not a step
+            return;
+        }
+        for k in 0..2 {
+            let Some(r) = rises[k] else { continue };
+            let x = feet[k].0 / unit;
+            match self.lifted[k] {
+                None if r > STEP_UP => self.lifted[k] = Some(x),
+                Some(from) if r < STEP_DOWN => {
+                    self.lifted[k] = None;
+                    if (x - from).abs() <= MAX_STEP_SHIFT {
+                        self.since_step = Some(0.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Each foot's height over its floor in body units (left, right), for
+    /// the signal log.
+    pub fn foot_rises(&self, pose: &Pose) -> [Option<f32>; 2] {
+        let unit = body_unit(pose);
+        let feet = ankle_points(pose);
+        std::array::from_fn(|k| Some((self.floor[k]? - feet?[k].1) / unit?))
+    }
+
+    /// Walking from steps in place, 0..1: full after a step, ramping down
+    /// [`WALK_HOLD`] later. None without visible ankles.
+    pub fn walk(&self, pose: &Pose) -> Option<f32> {
+        ankles(pose)?;
+        Some(self.since_step.map_or(0.0, |t| {
+            (1.0 - (t - WALK_HOLD).max(0.0) / WALK_RAMP).clamp(0.0, 1.0)
+        }))
+    }
+
     /// Shoulder height above the remembered floor, in shoulder widths: like
     /// [`Signal::ShoulderHeight`], but keeps working while the ankles are
     /// hidden (deep squat).
@@ -139,6 +209,13 @@ fn shoulder_y(pose: &Pose) -> Option<f32> {
     let l = visible(pose, Joint::LeftShoulder)?;
     let r = visible(pose, Joint::RightShoulder)?;
     Some((l.y + r.y) / 2.0)
+}
+
+/// Image (x, y) of the left and right ankle, if both are visible.
+fn ankle_points(pose: &Pose) -> Option<[(f32, f32); 2]> {
+    let l = visible(pose, Joint::LeftAnkle)?;
+    let r = visible(pose, Joint::RightAnkle)?;
+    Some([(l.x, l.y), (r.x, r.y)])
 }
 
 /// Image y of the left and right ankle, if both are visible.
@@ -166,6 +243,47 @@ mod tests {
         for &j in joints {
             pose.keypoints[j as usize].y += dy;
         }
+    }
+
+    /// Lifts the `feet` by `dy` px for `secs`, then puts them down `dx` px
+    /// to the side. The test pose's body unit is 100 px.
+    fn lift(t: &mut FloorTracker, feet: &[Joint], dy: f32, dx: f32, secs: f32) -> Pose {
+        let mut p = standing();
+        shift(&mut p, feet, -dy);
+        settle(t, &p, secs);
+        let mut p = standing();
+        for &j in feet {
+            p.keypoints[j as usize].x += dx;
+        }
+        t.update(Some(&p), DT);
+        p
+    }
+
+    #[test]
+    fn a_step_in_place_walks_for_a_while() {
+        let mut t = FloorTracker::default();
+        let p = standing();
+        settle(&mut t, &p, 1.0);
+        assert_eq!(t.walk(&p), Some(0.0));
+        let p = lift(&mut t, &[Joint::LeftAnkle], 25.0, 0.0, 0.25);
+        assert_eq!(t.walk(&p), Some(1.0));
+        settle(&mut t, &p, 0.6);
+        assert_eq!(t.walk(&p), Some(1.0), "held between steps");
+        settle(&mut t, &p, 0.6);
+        assert_eq!(t.walk(&p), Some(0.0), "stopped");
+    }
+
+    #[test]
+    fn side_steps_jumps_and_noise_dont_walk() {
+        let mut t = FloorTracker::default();
+        settle(&mut t, &standing(), 1.0);
+        let p = lift(&mut t, &[Joint::LeftAnkle], 25.0, 40.0, 0.25);
+        assert_eq!(t.walk(&p), Some(0.0), "side step");
+        let feet = [Joint::LeftAnkle, Joint::RightAnkle];
+        let p = lift(&mut t, &feet, 25.0, 0.0, 0.25);
+        assert_eq!(t.walk(&p), Some(0.0), "jump");
+        let p = lift(&mut t, &[Joint::RightAnkle], 7.0, 0.0, 0.25);
+        assert_eq!(t.walk(&p), Some(0.0), "ankle noise");
     }
 
     #[test]

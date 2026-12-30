@@ -449,6 +449,25 @@ pub fn vr_bindings() -> Vec<Binding> {
             target: Target::VrGrip(side),
         });
     }
+    // Moving (user choices 2026-12-21): step in place to walk forward, step
+    // sideways to strafe (like the gamepad preset's BodyX: a step pushes
+    // the stick for ~1 s).
+    out.push(Binding {
+        signal: Signal::Walk,
+        kind: axis(0.0, 1.0),
+        target: Target::VrStickY(Side::Left),
+    });
+    out.push(Binding {
+        signal: Signal::BodyX,
+        kind: ControlKind::Axis {
+            from: -0.2,
+            to: 0.2,
+            bipolar: true,
+            deadzone: 0.25,
+            recenter: 0.8,
+        },
+        target: Target::VrStickX(Side::Left),
+    });
     out
 }
 
@@ -573,6 +592,7 @@ impl Mapper {
                 }
                 s => pose.and_then(|p| match s {
                     Signal::Jump => floor.jump(p),
+                    Signal::Walk => floor.walk(p),
                     Signal::ShoulderHeight => floor.shoulder_height(p),
                     s => s.value(p),
                 }),
