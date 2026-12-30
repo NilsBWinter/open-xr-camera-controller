@@ -25,10 +25,20 @@
 // arrives, the controller keeps a fixed grip tilt with its origin at the
 // wrist.
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "ws2_32.lib")
+#endif
+#else
 #include <arpa/inet.h>
+#include <cerrno>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 #include <chrono>
 #include <cmath>
@@ -41,6 +51,24 @@
 using namespace vr;
 
 namespace {
+
+// The UDP socket, the same on Linux and Windows (Winsock).
+#ifdef _WIN32
+using Socket = SOCKET;
+const Socket kNoSocket = INVALID_SOCKET;
+void CloseSocket(Socket s) { closesocket(s); }
+std::string SocketError() { return "error " + std::to_string(WSAGetLastError()); }
+bool SetNonBlocking(Socket s) {
+    u_long on = 1;
+    return ioctlsocket(s, FIONBIO, &on) == 0;
+}
+#else
+using Socket = int;
+const Socket kNoSocket = -1;
+void CloseSocket(Socket s) { close(s); }
+std::string SocketError() { return std::strerror(errno); }
+bool SetNonBlocking(Socket s) { return fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK) == 0; }
+#endif
 
 // Must match src/vr.rs.
 constexpr uint16_t kPort = 41700;
@@ -484,8 +512,12 @@ public:
     }
 
     void Cleanup() override {
-        if (socket_ >= 0) close(socket_);
-        socket_ = -1;
+        if (socket_ != kNoSocket) CloseSocket(socket_);
+        socket_ = kNoSocket;
+#ifdef _WIN32
+        if (winsock_) WSACleanup();
+        winsock_ = false;
+#endif
         VR_CLEANUP_SERVER_DRIVER_CONTEXT();
     }
 
@@ -505,16 +537,24 @@ public:
 
 private:
     void OpenSocket() {
-        socket_ = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+#ifdef _WIN32
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+            Log("could not start Winsock");
+            return;
+        }
+        winsock_ = true;
+#endif
+        socket_ = socket(AF_INET, SOCK_DGRAM, 0);
         sockaddr_in addr = {};
         addr.sin_family = AF_INET;
         addr.sin_port = htons(kPort);
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        if (socket_ < 0 || bind(socket_, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0) {
-            Log("could not listen on 127.0.0.1:" + std::to_string(kPort) + ": " +
-                std::strerror(errno));
-            if (socket_ >= 0) close(socket_);
-            socket_ = -1;
+        if (socket_ == kNoSocket || !SetNonBlocking(socket_) ||
+            bind(socket_, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0) {
+            Log("could not listen on 127.0.0.1:" + std::to_string(kPort) + ": " + SocketError());
+            if (socket_ != kNoSocket) CloseSocket(socket_);
+            socket_ = kNoSocket;
             return;
         }
         Log("listening on 127.0.0.1:" + std::to_string(kPort));
@@ -522,12 +562,12 @@ private:
 
     // Takes every waiting packet; the newest wins.
     void ReadPackets(Clock::time_point now) {
-        if (socket_ < 0) return;
+        if (socket_ == kNoSocket) return;
         Packet packet;
         for (;;) {
-            const ssize_t n = recv(socket_, &packet, sizeof packet, 0);
-            if (n < 0) break;  // EAGAIN: nothing more waiting
-            if (n != static_cast<ssize_t>(sizeof packet) ||
+            const long n = recv(socket_, reinterpret_cast<char *>(&packet), sizeof packet, 0);
+            if (n < 0) break;  // would block: nothing more waiting
+            if (n != static_cast<long>(sizeof packet) ||
                 std::memcmp(packet.magic, kMagic, 4) != 0 || packet.version != kVersion) {
                 if (!warned_bad_packet_) {
                     Log("ignoring a packet with the wrong size, magic or version");
@@ -572,7 +612,10 @@ private:
 
     Controller left_{TrackedControllerRole_LeftHand};
     Controller right_{TrackedControllerRole_RightHand};
-    int socket_ = -1;
+    Socket socket_ = kNoSocket;
+#ifdef _WIN32
+    bool winsock_ = false;
+#endif
     bool receiving_ = false;
     bool warned_bad_packet_ = false;
     bool calibrate_requested_ = false;
@@ -585,7 +628,12 @@ Provider g_provider;
 }  // namespace
 
 // SteamVR looks up this symbol when it loads the driver.
-extern "C" __attribute__((visibility("default"))) void *HmdDriverFactory(
+#ifdef _WIN32
+#define OXR_EXPORT __declspec(dllexport)
+#else
+#define OXR_EXPORT __attribute__((visibility("default")))
+#endif
+extern "C" OXR_EXPORT void *HmdDriverFactory(
     const char *interface_name, int *return_code) {
     if (std::strcmp(interface_name, IServerTrackedDeviceProvider_Version) == 0) {
         return &g_provider;
