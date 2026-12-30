@@ -341,6 +341,29 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   hand model's wrist places the hand (when found) and the offset isn't learned. `WristGuard` follows a fast jump at
   once when the hand model's wrist is within 0.25 bu of it (holding then snapping looked like a jump). User-tested:
   jumping gone.
+- **Hand crops when the forearm points at the camera (v0.23.0, saved crops/frames 2026-12-30, tray pose = palms up,
+  hands in front):** the forearm (elbow → wrist) crop was upside down and below the hand (the pose wrist sits at the
+  palm's base, the fingers point outward and toward the camera): hands found in 2–23 % of the frames, palms flipped.
+  Below 0.3 torso lengths of seen forearm, `HandRoi::search` cycles 3 crops, one per frame while lost (image-up
+  0.45 torso on the wrist; outward-down 0.6; outward 0.6, both 0.2 past the wrist): no single crop worked for all
+  (replayed per crop: left/right tray, left/right turned), any of the 3 found 93/66/96/98 %. Live: 58–100 %.
+  Tracked crops are checked against `search(…, 0)` (wider). Debug: `OXR_HAND_CROP_DIR` + `OXR_FRAME_DIR` dumps,
+  ignored tests `eval_crops_on_recorded_frames` (pose + hand model on frames, crop variants) and
+  `eval_handedness_on_saved_crops`.
+- **The hand model's handedness output** (logged, file names of crop dumps, signal log "handedness"): ~0 = left,
+  ~1 = right for unambiguous views, but palm up / fingers toward the camera it jumps 0.05–0.98 on one hand. **Not
+  usable** to reject wrong-hand crops (called the right hand "left"), and mirroring the 3D landmarks to the known side
+  when it disagrees made the palm *less* steady (replayed on crops: right step p50 29° → 33°, p90 123° → 174°).
+- **Palm jump guard:** the right hand's palm read > 40° away in one frame in 19–26 % of tray frames (left 3–9 %);
+  `VrSender` leaves a reading > 40° from the last *accepted reading* out of the smoothing until it stays 0.3 s
+  (against the smoothed rotation it stalled real fast turns, which lag behind). User: "calmer, good for now".
+- **Hands over the torso:** a hand seen within 0.8 × half the shoulder width of the middle, between shoulders and
+  hips, gets at least 0.15 m forward (it can't be inside the body). **Known limit, body turned ~30° right:** the left
+  forearm lies across the torso in the image, the left hand looks next to the right one; really it is ~0.1 m further
+  forward — depth a single camera can't see. Hands now 0.23 m apart (were 0.08; real ~0.3). The planned torso-turn
+  compensation (shoulder depth ± (w/2)·sin θ ≈ ±9 cm, direction from the nose) was **not built**: after step A turned
+  left and staggered stances were fine, and the offset would fix only a fraction of the turned-right case while the
+  nose is wrong whenever the head turns alone.
 - **Hand skeletons (5d, 2026-12-21):** SteamVR itself (dashboard, compositor) **never draws skeletal hands**, not
   even for real Index controllers; only apps with skeletal input do (SteamVR Home is Windows-only). Apps also bind
   input only for controller types they know: our own type logged "has no configured binding", so the driver presents
@@ -512,7 +535,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   lock (user idea) and step lock. All thresholds from logged user data (`OXR_SIGNAL_LOG`).
 - 2026-12-21: VR (5): own thin C++ OpenVR driver + Rust app over local UDP (no maintained Rust driver crate; hobo_vr
   has Linux issues). Support both headset-relative and no-headset placement (user).
-- 2026-12-30: `feature/torso-turn` step A: arm lengths learned while playing (strict reliable-frame checks, grow-only, symmetric), dead zone 0.3, Reach default 100 %, hand model places uncertain wrists, guard follows confirmed fast moves. Step B next: torso-turn compensation (shoulder depth offset from the shoulder-width ratio, direction from the nose).
+- 2026-12-30: v0.23.0 (`feature/torso-turn`): arm lengths learned while playing (strict reliable-frame checks, grow-only, symmetric), dead zone 0.3, Reach default 100 %, hand model places uncertain wrists, guard follows confirmed fast moves; search crops for forearms pointing at the camera, palm jump guard, hands over the torso stay ≥ 0.15 m in front. Torso-turn compensation dropped (user chose to look for other fixes; the recordings showed it wouldn't help). Later: right palm still noisier than the left.
 - 2026-12-30: v0.22.1: head-top estimate from the face keypoints (eyes/ears/nose), fallback 0.65 body units; the signal log also records nose and eyes.
 - 2026-12-30: v0.22.0: spoken placement + calibration hints on the headset (espeak-ng + pw-play to the "Index HMD" sink; Windows: System.Speech). **The app must also work on Windows (user, 2026-12-30):** new platform code gets a `cfg(windows)` path; full port (ViGEm gamepad, driver .dll, settings path) is a later step.
 - 2026-12-30: v0.21.0: VR hand position from the hand model's wrist (smoothed offset, depth still from the pose wrist), saved arm calibration, Reach scale (130 %). Debug signal log gained joint x/y columns.

@@ -145,6 +145,24 @@ const CROP_PER_FOREARM: f32 = 0.9;
 const MIN_CROP_PER_TORSO: f32 = 0.32;
 /// How far past the wrist the crop center sits, in crop sizes.
 const CENTER_PAST_WRIST: f32 = 0.2;
+/// A forearm shorter than this (torso lengths) points at the camera: its
+/// elbow → wrist direction is noise, and the pose's wrist sits at the base
+/// of the palm. Then the hand is searched with [`SEARCH_CROPS`] in turn,
+/// one per frame while it is lost. Tray pose (palms up, hands in front),
+/// recorded frames 2026-12-30: forearms 0.12–0.21; the forearm crop found
+/// the hands in 9 % (left) / 21 % (right) of the frames, it was upside
+/// down and below the hand.
+const SHORT_FOREARM: f32 = 0.3;
+/// Search crops: (size in torso lengths, center past the wrist in crop
+/// sizes, which way is "up" in the crop). No single crop worked for all:
+/// found per crop (+ refinement) for left/right tray, left/right turned:
+/// image up 91/11/96/0 %, outward and down 40/62/54/48 %, outward 71/18/58/98
+/// %; any of the three 93/66/96/98 %.
+const SEARCH_CROPS: [(f32, f32, SearchUp); 3] = [
+    (0.45, 0.0, SearchUp::Image),
+    (0.6, 0.2, SearchUp::OutwardDown),
+    (0.6, 0.2, SearchUp::Outward),
+];
 
 /// Landmark-based crop size in palm sizes. An open hand reaches ~2 palm
 /// lengths from the wrist; the margin absorbs movement between frames.
@@ -156,6 +174,17 @@ const CENTER_PER_PALM: f32 = 0.9;
 const MAX_TRACK_OFFSET: f32 = 1.0;
 /// ...or sizes differing by more than this factor (in either direction).
 const MAX_TRACK_SCALE: f32 = 2.5;
+
+/// Which way is "up" (toward the fingers) in a search crop.
+#[derive(Clone, Copy, Debug)]
+enum SearchUp {
+    /// The image's up.
+    Image,
+    /// Away from the body's middle, sideways.
+    Outward,
+    /// Away from the body's middle and 45° down.
+    OutwardDown,
+}
 
 /// A square, rotated region of the frame that should contain one hand.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -190,6 +219,39 @@ impl HandRoi {
         let past = size * CENTER_PAST_WRIST;
         Some(Self {
             center: (w.x + up.0 * past, w.y + up.1 * past),
+            size,
+            up,
+        })
+    }
+
+    /// The crop to look for a lost hand with, on the `attempt`th frame since
+    /// it was lost: [`HandRoi::from_pose`], or, when the forearm points at
+    /// the camera, the [`SEARCH_CROPS`] in turn.
+    pub fn search(pose: &Pose, side: Side, attempt: usize) -> Option<Self> {
+        let (elbow, wrist) = match side {
+            Side::Left => (Joint::LeftElbow, Joint::LeftWrist),
+            Side::Right => (Joint::RightElbow, Joint::RightWrist),
+        };
+        let (e, w) = (pose.joint(elbow), pose.joint(wrist));
+        let torso = torso_length(pose)?;
+        if e.score < MIN_SCORE || w.score < MIN_SCORE {
+            return None;
+        }
+        if (w.x - e.x).hypot(w.y - e.y) >= SHORT_FOREARM * torso {
+            return Self::from_pose(pose, side);
+        }
+        let (size, past, up) = SEARCH_CROPS[attempt % SEARCH_CROPS.len()];
+        // The camera faces the person: their right is the image's left.
+        let out = if side == Side::Right { -1.0 } else { 1.0 };
+        let diag = std::f32::consts::FRAC_1_SQRT_2;
+        let up = match up {
+            SearchUp::Image => (0.0, -1.0),
+            SearchUp::Outward => (out, 0.0),
+            SearchUp::OutwardDown => (out * diag, diag),
+        };
+        let size = size * torso;
+        Some(Self {
+            center: (w.x + up.0 * size * past, w.y + up.1 * size * past),
             size,
             up,
         })
@@ -313,6 +375,12 @@ pub struct Hand {
     curls: [f32; 5],
     /// Model confidence that the crop contains a hand, 0..1.
     pub presence: f32,
+    /// The model's handedness output, 0..1: low = left hand (crops of
+    /// hanging hands: left 0.00–0.05, right 0.89–1.00). Logged only: palm up
+    /// with the fingers toward the camera it jumped 0.05–0.98 on one hand,
+    /// and mirroring its 3D landmarks to the known side made the palm less
+    /// steady, not more (saved crops, 2026-12-30).
+    pub handedness: f32,
 }
 
 impl Hand {
@@ -466,6 +534,8 @@ pub struct HandTracker {
     estimator: HandEstimator,
     /// Next crop per side (index: `Side as usize`), from the last found hand.
     tracked: [Option<HandRoi>; 2],
+    /// Frames since each hand was lost, picks the search crop.
+    attempt: [usize; 2],
     /// Smoothed finger curls per side, from the found hands.
     curls: [Option<[f32; 5]>; 2],
     /// Debug: saves the model inputs (env `OXR_HAND_CROP_DIR`).
@@ -477,6 +547,7 @@ impl HandTracker {
         Self {
             estimator,
             tracked: [None, None],
+            attempt: [0; 2],
             curls: [None, None],
             dump: DumpDir::from_env("OXR_HAND_CROP_DIR"),
         }
@@ -497,7 +568,9 @@ impl HandTracker {
         let mut dump = self.dump.as_mut().and_then(|d| d.due().then_some(d));
         for side in [Side::Left, Side::Right] {
             let i = side as usize;
-            let pose_roi = HandRoi::from_pose(pose, side);
+            // What a tracked crop must agree with (wider than the forearm
+            // crop when the forearm points at the camera).
+            let pose_roi = HandRoi::search(pose, side, 0);
             let tracked = self.tracked[i]
                 .take()
                 .filter(|t| pose_roi.is_none_or(|p| t.agrees_with(&p)));
@@ -508,9 +581,11 @@ impl HandTracker {
                     .dump_input(dump.as_deref_mut(), &h, "tracked");
                 hand = Some(h);
             }
+            let search = HandRoi::search(pose, side, self.attempt[i]);
             if !hand.as_ref().is_some_and(Hand::found)
-                && let Some(roi) = pose_roi
+                && let Some(roi) = search
             {
+                self.attempt[i] += 1;
                 let h = self.estimator.estimate(width, height, rgb, side, roi)?;
                 self.estimator.dump_input(dump.as_deref_mut(), &h, "pose");
                 // Not found: the landmarks are usually still roughly on the
@@ -531,6 +606,7 @@ impl HandTracker {
             if let Some(h) = hand {
                 if h.found() {
                     self.tracked[i] = HandRoi::from_landmarks(&h.landmarks);
+                    self.attempt[i] = 0;
                 }
                 hands.push(h);
             }
@@ -617,7 +693,10 @@ impl HandEstimator {
             Side::Left => "left",
             Side::Right => "right",
         };
-        let name = format!("{side}-{source}-p{:.2}", hand.presence);
+        let name = format!(
+            "{side}-{source}-p{:.2}-h{:.2}",
+            hand.presence, hand.handedness
+        );
         dump.save(&name, INPUT_SIZE, INPUT_SIZE, &rgb);
     }
 
@@ -644,6 +723,8 @@ impl HandEstimator {
         );
         let (_, presence) = outputs[1].try_extract_tensor::<f32>()?;
         let presence = presence[0];
+        let (_, handedness) = outputs[2].try_extract_tensor::<f32>()?;
+        let handedness = handedness[0];
 
         let mut landmarks = [(0.0, 0.0); NUM_LANDMARKS];
         for (lm, &[x, y, _z]) in landmarks.iter_mut().zip(points.as_chunks::<3>().0) {
@@ -666,6 +747,7 @@ impl HandEstimator {
             world,
             curls: [0.0; 5],
             presence,
+            handedness,
         };
         hand.curls = hand.measure_curls();
         Ok(hand)
@@ -711,6 +793,7 @@ mod tests {
             world: [[0.0; 3]; NUM_LANDMARKS],
             curls: [0.0; 5],
             presence: 1.0,
+            handedness: 0.0,
         }
     }
 
@@ -880,6 +963,27 @@ mod tests {
     }
 
     #[test]
+    fn a_forearm_pointing_at_the_camera_is_searched_in_turn() {
+        // `standing`: right elbow (255, 150), torso 100 px.
+        let mut p = crate::signals::tests::standing();
+        let long = HandRoi::search(&p, Side::Right, 1);
+        assert_eq!(long, HandRoi::from_pose(&p, Side::Right), "normal forearm");
+        // Forearm 10 px: pointing at the camera.
+        crate::signals::tests::set(&mut p, Joint::RightWrist, 255.0, 160.0);
+        let crops: Vec<_> = (0..4)
+            .map(|a| HandRoi::search(&p, Side::Right, a).unwrap())
+            .collect();
+        assert_eq!(crops[0].up, (0.0, -1.0));
+        assert!((crops[0].size - 45.0).abs() < 1e-3);
+        assert_eq!(crops[0].center, (255.0, 160.0), "on the wrist");
+        // Outward is the image's left for the right hand.
+        assert!(crops[1].up.0 < 0.0 && crops[1].up.1 > 0.0, "outward, down");
+        assert_eq!(crops[2].up, (-1.0, 0.0));
+        assert!(crops[2].center.0 < 255.0);
+        assert_eq!(crops[3], crops[0], "round and round");
+    }
+
+    #[test]
     fn hanging_arm_turns_the_crop_upside_down() {
         // Forearm pointing down: fingers (crop top) are lower on screen.
         let roi = HandRoi {
@@ -916,6 +1020,64 @@ mod model_tests {
         }
     }
 
+    /// Debug: runs the hand model on saved model inputs (`OXR_HAND_CROP_DIR`
+    /// dumps, side from the file name) and prints handedness and the palm
+    /// rotation (crop-relative body frame) as the model gave it and mirrored.
+    /// `OXR_EVAL_CROPS=<dir> cargo test --release eval_handedness -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn eval_handedness_on_saved_crops() {
+        use crate::pose::{MODEL_PATH as POSE_MODEL, PoseEstimator};
+        let Some(dir) = std::env::var_os("OXR_EVAL_CROPS") else {
+            return;
+        };
+        let pose_est = PoseEstimator::load(POSE_MODEL, PoseConfig::default()).unwrap();
+        let mut est =
+            HandEstimator::load(pose_est.env(), MODEL_PATH, PoseConfig::default()).unwrap();
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        files.sort();
+        println!("ms,side,presence,handedness,qw,qx,qy,qz,mw,mx,my,mz");
+        let roi = HandRoi {
+            center: (112.0, 112.0),
+            size: 224.0,
+            up: (0.0, -1.0),
+        };
+        for path in files {
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            let side = if name.contains("-left-") {
+                Side::Left
+            } else {
+                Side::Right
+            };
+            let data = std::fs::read(&path).unwrap();
+            let mut parts = data.splitn(4, |&b| b == b'\n');
+            parts.nth(2);
+            let rgb = parts.next().unwrap();
+            let mut h = est.estimate(224, 224, rgb, side, roi).unwrap();
+            let raw = h.palm_rotation();
+            for w in h.world.iter_mut() {
+                w[2] = -w[2];
+            }
+            let mirrored = h.palm_rotation();
+            let q = |q: Option<quat::Quat>| {
+                q.map_or(",,,".to_string(), |q| {
+                    format!("{:.4},{:.4},{:.4},{:.4}", q[0], q[1], q[2], q[3])
+                })
+            };
+            println!(
+                "{},{side:?},{:.2},{:.2},{},{}",
+                &name[..7],
+                h.presence,
+                h.handedness,
+                q(raw),
+                q(mirrored)
+            );
+        }
+    }
+
     /// Development tool: compares pose-crop variants on recorded frames
     /// (`OXR_FRAME_DIR` dumps). Every frame is evaluated on its own, as if
     /// tracking had just lost the hand. Prints one CSV line per frame and side.
@@ -935,18 +1097,21 @@ mod model_tests {
             .map(|e| e.unwrap().path())
             .collect();
         files.sort();
-        // (size factor, center past wrist in new crop sizes)
+        // (min crop per torso, center past wrist in crop sizes, up: 0 forearm,
+        // 1 image up, 2 outward, 3 outward and 45° down)
         let variants = [
-            (1.0, 0.3),
-            (0.7, 0.2),
-            (0.6, 0.1),
-            (0.5, 0.1),
-            (0.5, 0.0),
-            (0.4, 0.0),
+            (0.32, 0.2, 0u8),
+            (0.45, 0.0, 1),
+            (0.45, 0.2, 2),
+            (0.6, 0.2, 2),
+            (0.45, 0.3, 2),
+            (0.6, 0.0, 2),
+            (0.45, 0.2, 3),
+            (0.6, 0.2, 3),
         ];
-        print!("ms,side,wrist_score");
-        for (s, c) in variants {
-            print!(",s{s}c{c},s{s}c{c}+refine");
+        print!("ms,side,wrist_score,forearm_per_torso,ex,ey,wx,wy");
+        for (m, c, up) in variants {
+            print!(",m{m}c{c}u{up},+refine");
         }
         println!();
         for path in files {
@@ -961,29 +1126,42 @@ mod model_tests {
             let rgb = parts.next().unwrap();
             let ms = path.file_name().unwrap().to_string_lossy()[..7].to_string();
             let pose = pose_est.estimate(w, h, rgb).unwrap();
+            let torso = torso_length(&pose).unwrap_or(0.0);
             for side in [Side::Left, Side::Right] {
-                let wrist = match side {
-                    Side::Left => Joint::LeftWrist,
-                    Side::Right => Joint::RightWrist,
+                let (elbow, wrist) = match side {
+                    Side::Left => (Joint::LeftElbow, Joint::LeftWrist),
+                    Side::Right => (Joint::RightElbow, Joint::RightWrist),
                 };
-                print!("{ms},{side:?},{:.2}", pose.joint(wrist).score);
-                let Some(base) = HandRoi::from_pose(&pose, side) else {
+                let (e, wr) = (pose.joint(elbow), pose.joint(wrist));
+                let forearm = (wr.x - e.x).hypot(wr.y - e.y);
+                print!(
+                    "{ms},{side:?},{:.2},{:.2},{:.0},{:.0},{:.0},{:.0}",
+                    wr.score,
+                    forearm / torso.max(1.0),
+                    e.x,
+                    e.y,
+                    wr.x,
+                    wr.y
+                );
+                if e.score < MIN_SCORE || wr.score < MIN_SCORE || forearm < 2.0 {
                     println!();
                     continue;
-                };
-                let wrist_pt = (
-                    base.center.0 - base.up.0 * base.size * CENTER_PAST_WRIST,
-                    base.center.1 - base.up.1 * base.size * CENTER_PAST_WRIST,
-                );
-                for (sf, c) in variants {
-                    let size = base.size * sf;
+                }
+                // The person's right is the image's left.
+                let out = if side == Side::Right { -1.0 } else { 1.0 };
+                let diag = std::f32::consts::FRAC_1_SQRT_2;
+                for (m, c, mode) in variants {
+                    let up = match mode {
+                        0 => ((wr.x - e.x) / forearm, (wr.y - e.y) / forearm),
+                        1 => (0.0, -1.0),
+                        2 => (out, 0.0),
+                        _ => (out * diag, diag),
+                    };
+                    let size = (forearm * CROP_PER_FOREARM).max(torso * m);
                     let roi = HandRoi {
-                        center: (
-                            wrist_pt.0 + base.up.0 * size * c,
-                            wrist_pt.1 + base.up.1 * size * c,
-                        ),
+                        center: (wr.x + up.0 * size * c, wr.y + up.1 * size * c),
                         size,
-                        up: base.up,
+                        up,
                     };
                     let first = hand_est.estimate(w, h, rgb, side, roi).unwrap();
                     let refined = HandRoi::from_landmarks(&first.landmarks)

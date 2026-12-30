@@ -132,6 +132,14 @@ const WRIST_CONFIDENT: f32 = 0.5;
 /// reaching out gave at most 0.45 m for a 1.81 m person and 130 % felt best
 /// (user test 2026-12-30); the learned arms make up for that, so 100 %.
 pub const DEFAULT_REACH_SCALE: f32 = 1.0;
+/// A hand the camera sees in front of the torso (within this share of the
+/// half shoulder width from the middle, between shoulders and hips) can't
+/// be inside the body: it is at least `BODY_FRONT` meters in front of the
+/// shoulders (chest depth). Turned to the right, the left forearm lies
+/// across the body in the image, reads as no reach, and the hand "went into
+/// my body" (user test 2026-12-30).
+const TORSO_BOX: f32 = 0.8;
+const BODY_FRONT: f32 = 0.15;
 /// Smoothing of the sent velocity (0..1, share of the newest sample).
 const VELOCITY_SMOOTHING: f32 = 0.5;
 
@@ -218,6 +226,14 @@ const MAX_ANGULAR: f32 = 6.0;
 /// A rotation that jumps more than this (radians, ~40°) in one frame is a
 /// misread of the hand model, not motion: no prediction from it.
 const MAX_TURN_PER_FRAME: f32 = 0.7;
+/// A reading that far from the last accepted one is also left out of the
+/// smoothed rotation, until it stays there for this long (seconds): a real
+/// sudden turn. (Against the last reading, not the smoothed rotation, which
+/// lags far behind in a fast real turn.) The hand model's
+/// palm jumped > 40° in 19–26 % of the right hand's frames in the tray pose
+/// (palm up, fingers toward the camera), the left's in 3–9 % (user test
+/// 2026-12-30, "right hand does still jitter").
+const ROTATION_TRUST: f32 = 0.3;
 
 /// Turns poses into hand positions; measures the arm lengths in a T-pose
 /// calibration. Keep one per person.
@@ -419,7 +435,12 @@ impl HandPlacer {
             let smoothed = &mut self.forward[side as usize];
             let forward = smoothed.map_or(raw, |f| f + (raw - f) * FORWARD_SMOOTHING);
             *smoothed = Some(forward);
-            let forward = (forward * reach_scale).min(body_distance * MAX_DEPTH_SHARE);
+            let mut forward = forward * reach_scale;
+            let (dx, dy) = (point.0 - shoulders.0, point.1 - shoulders.1);
+            if dx.abs() < TORSO_BOX * (l.x - r.x).abs() / 2.0 && dy > 0.0 && dy < unit {
+                forward = forward.max(BODY_FRONT);
+            }
+            let forward = forward.min(body_distance * MAX_DEPTH_SHARE);
             // Undo the perspective: closer means magnified about the center.
             let shrink = (body_distance - forward) / body_distance;
             let seen = (
@@ -794,6 +815,10 @@ pub struct VrSender {
     /// and the palm's angular velocity (rad/s, body frame, OpenVR axes).
     last_rotation: [Option<Quat>; 2],
     angular: [[f32; 3]; 2],
+    /// Per palm: the last accepted rotation reading, and how long readings
+    /// that jumped away from it have been left out (seconds).
+    accepted: [Option<Quat>; 2],
+    jumped_for: [f32; 2],
     /// Per hand: the One Euro filters of the position (x, y, z) and the
     /// rotation filter's averaged turn (rad/s, the residual toward the
     /// measurement; jitter averages out, a real turn doesn't).
@@ -833,6 +858,8 @@ impl VrSender {
             velocity: [[0.0; 3]; 2],
             last_rotation: [None; 2],
             angular: [[0.0; 3]; 2],
+            accepted: [None; 2],
+            jumped_for: [0.0; 2],
             position_filters: Default::default(),
             turn: [[0.0; 3]; 2],
             smoothing: DEFAULT_SMOOTHING,
@@ -868,7 +895,21 @@ impl VrSender {
                 if let (Some(old), Some(new)) = (smoothed.rotation, new.rotation) {
                     glitch = speed(quat::angular_velocity(old, new, 1.0)) > MAX_TURN_PER_FRAME;
                 }
-                smoothed.rotation = match (smoothed.rotation, new.rotation) {
+                let mut measured = new.rotation;
+                let jumped = match (self.accepted[i], new.rotation) {
+                    (Some(a), Some(n)) => {
+                        speed(quat::angular_velocity(a, n, 1.0)) > MAX_TURN_PER_FRAME
+                    }
+                    _ => false,
+                };
+                if jumped && self.jumped_for[i] < ROTATION_TRUST {
+                    self.jumped_for[i] += dt;
+                    measured = smoothed.rotation;
+                } else {
+                    self.jumped_for[i] = 0.0;
+                    self.accepted[i] = new.rotation.or(self.accepted[i]);
+                }
+                smoothed.rotation = match (smoothed.rotation, measured) {
                     (Some(old), Some(new)) if dt > 0.0 => {
                         let turn = &mut self.turn[i];
                         let residual = quat::angular_velocity(old, new, dt);
@@ -1259,6 +1300,20 @@ mod tests {
                 .unwrap();
         }
         assert!(angle(&v) > 75.0, "{}°", angle(&v));
+        // The palm reads 120° off in every other frame: left out.
+        let mut v = VrSender::new().unwrap();
+        for k in 0..60 {
+            let deg = if k % 2 == 0 { 0.0 } else { 120.0 };
+            v.send([None; 2], shape(about_y(deg)), NO_INPUTS, false, dt, 0.0)
+                .unwrap();
+            assert!(angle(&v).abs() < 1.0, "frame {k}: {}°", angle(&v));
+        }
+        // It stays there: believed after a while.
+        for _ in 0..30 {
+            v.send([None; 2], shape(about_y(120.0)), NO_INPUTS, false, dt, 0.0)
+                .unwrap();
+        }
+        assert!(angle(&v) > 100.0, "{}°", angle(&v));
     }
 
     #[test]
@@ -1412,6 +1467,20 @@ mod tests {
         // corrected, the hand sits nearer the body's middle than it looks.
         let m_per_px = TORSO_PER_HEIGHT * 1.75 / 100.0;
         assert!(r[0] > 0.0 && r[0] < 40.0 * m_per_px, "{r:?}");
+    }
+
+    #[test]
+    fn a_hand_in_front_of_the_torso_is_not_inside_the_body() {
+        // The right forearm lies across the body (seen at full length):
+        // wrist in front of the belly, no reach from the arm.
+        let mut p = standing();
+        set(&mut p, Joint::RightElbow, 260.0, 150.25);
+        set(&mut p, Joint::RightWrist, 310.0, 150.25);
+        let r = learned().place(&p, NO_HANDS, 1.75, 1.0, 1.0)[RIGHT].unwrap();
+        assert!((r[2] - BODY_FRONT).abs() < 1e-4, "{r:?}");
+        // Hanging beside the body: no change.
+        let r = learned().place(&standing(), NO_HANDS, 1.75, 1.0, 1.0)[RIGHT].unwrap();
+        assert!(r[2] < 0.05, "{r:?}");
     }
 
     #[test]
