@@ -465,7 +465,7 @@ fn capture_loop(
                     .map(|h| h.landmarks[crate::hand::landmark::WRIST])
             });
             let positions = pose.as_ref().map_or([None; 2], |p| {
-                let p = wrists.check(p, dt);
+                let p = wrists.check(p, hand_wrists, dt);
                 placer.place(
                     &p,
                     hand_wrists,
@@ -611,6 +611,7 @@ impl SignalLog {
                 header.push(format!("grip joints {side}"));
                 header.push(format!("grip reach {side}"));
                 header.push(format!("palm facing {side}"));
+                header.push(format!("handedness {side}"));
             }
             header.extend([
                 "placement off center".to_string(),
@@ -672,6 +673,7 @@ impl SignalLog {
             row.push(fmt(parts.map(|p| grip(p.0))));
             row.push(fmt(parts.and_then(|p| p.1).map(grip)));
             row.push(fmt(parts.map(|p| p.2)));
+            row.push(fmt(hand.map(|h| h.handedness)));
         }
         row.push(fmt(placement.0));
         row.push(fmt(placement.1));
