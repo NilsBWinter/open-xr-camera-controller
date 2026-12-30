@@ -128,6 +128,8 @@ pub struct Shared {
     pub vr_prediction_ms: f32,
     /// VR smoothing, 0 (lively) .. 1 (calm); see `vr::DEFAULT_SMOOTHING`.
     pub vr_smoothing: f32,
+    /// Whether placement hints and the calibration are spoken.
+    pub vr_voice: bool,
     /// The hand positions last sent to the driver (meters, body frame).
     pub vr_hands: crate::vr::HandPositions,
 }
@@ -288,6 +290,8 @@ fn capture_loop(
     }
     let mut guide = PlacementGuide::default();
     let mut wrists = crate::vr::WristGuard::default();
+    let mut voice = crate::voice::Voice::default();
+    let mut speaker = crate::voice::Speaker::default();
     let mut signal_log = SignalLog::from_env();
     let mut frame_dump = crate::debug_dump::DumpDir::from_env("OXR_FRAME_DIR");
 
@@ -429,16 +433,25 @@ fn capture_loop(
             let waiting = (!guide.ready()).then(|| checks.first_hint().unwrap_or("hold still"));
             placement = Some(checks);
             let mut save_facing = false;
+            let hint = placement.as_ref().and_then(|p| p.spoken_hint());
+            let mut say = None;
             match placer.calibrate(pose.as_ref(), dt, waiting) {
-                Some(CalibrationEvent::Progress(m) | CalibrationEvent::Failed(m)) => {
+                Some(CalibrationEvent::Progress(m)) => s.vr_calibration = Some(m),
+                Some(CalibrationEvent::Failed(m)) => {
                     s.vr_calibration = Some(m);
+                    say = Some("calibration failed, try again".to_owned());
                 }
                 Some(CalibrationEvent::Done(m)) => {
                     s.vr_calibration = Some(m);
                     crate::settings::save_vr_arms(placer.arms());
                     save_facing = true;
+                    say = Some("calibrated".to_owned());
                 }
                 None => {}
+            }
+            let said = voice.update(hint, placer.calibration_phase(), dt);
+            if let Some(text) = say.or(said).filter(|_| s.vr_voice) {
+                speaker.say(&text);
             }
             let body_height = if s.body_height > 0.0 {
                 s.body_height

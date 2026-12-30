@@ -58,6 +58,20 @@ impl Placement {
     pub fn first_hint(&self) -> Option<&'static str> {
         self.distance.or(self.centered).or(self.square)
     }
+
+    /// The hint to speak: like [`Placement::first_hint`], but a step back
+    /// or closer also says which side to go to, if that is off too. With
+    /// one hint at a time, someone close and off to the side only heard
+    /// "step back" (user test 2026-12-30: "did not hear step to right").
+    pub fn spoken_hint(&self) -> Option<&'static str> {
+        Some(match (self.distance, self.centered) {
+            (Some("step back"), Some("step to your left")) => "step back and to your left",
+            (Some("step back"), Some("step to your right")) => "step back and to your right",
+            (Some("step closer"), Some("step to your left")) => "step closer and to your left",
+            (Some("step closer"), Some("step to your right")) => "step closer and to your right",
+            _ => return self.first_hint(),
+        })
+    }
 }
 
 /// Runs the checks frame by frame with smoothing and the ready hold.
@@ -235,6 +249,13 @@ mod tests {
         // On the image's left = the person stands too far to their right.
         assert_eq!(check(&shifted(-100.0)).centered, Some("step to your left"));
         assert_eq!(check(&shifted(100.0)).centered, Some("step to your right"));
+        let both = Placement {
+            distance: Some("step back"),
+            centered: Some("step to your right"),
+            square: None,
+        };
+        assert_eq!(both.first_hint(), Some("step back"));
+        assert_eq!(both.spoken_hint(), Some("step back and to your right"));
         let mut p = placed();
         p.keypoints[Joint::Nose as usize].x -= 30.0;
         assert_eq!(check(&p).square, Some("turn a bit to your left"));
