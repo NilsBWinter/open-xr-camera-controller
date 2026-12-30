@@ -81,6 +81,25 @@ const MAX_DEPTH_SHARE: f32 = 0.7;
 /// the pose model drops a wrist for single frames, and a VR hand that
 /// blinks out and back is very disturbing (user test 2026-12-21).
 const POSITION_HOLD: f32 = 0.4;
+/// The hand model's wrist (sharper: it sees the hand in a close crop) moves
+/// the hand up/down and sideways, see [`HandPlacer::place`]. It is this
+/// arm's at most this many forearm lengths from the elbow...
+const HAND_WRIST_REACH: f32 = 1.4;
+/// ...or, without an elbow, at most this far (body units) from the pose's wrist.
+const HAND_WRIST_NEAR: f32 = 0.4;
+/// The offset hand wrist − pose wrist is followed with this share per frame
+/// while the hand model finds the hand, and fades back to 0 with this share
+/// while it doesn't. The hand model finds a hand in ~half the frames and the
+/// two wrists are ~0.08 body units apart (log 2026-12-30): switching between
+/// them made the hands hop, and the depth (from the forearm's seen length)
+/// spring back and forth when reaching ("like an elastic band").
+const HAND_OFFSET_FOLLOW: f32 = 0.3;
+const HAND_OFFSET_FADE: f32 = 0.05;
+/// Default scale of the forward distance. The pose model's keypoints sit
+/// inside the real joints, so the calibrated arms are short: reaching out
+/// gave at most 0.45 m for a 1.81 m person, whose wrist reaches ~0.6 m
+/// (log 2026-12-30, "arms feel too short"); 130 % felt best (user test).
+pub const DEFAULT_REACH_SCALE: f32 = 1.3;
 /// Smoothing of the sent velocity (0..1, share of the newest sample).
 const VELOCITY_SMOOTHING: f32 = 0.5;
 
@@ -177,6 +196,8 @@ pub struct HandPlacer {
     forward: [Option<f32>; 2],
     /// Averaged body unit, pixels.
     unit: Option<f32>,
+    /// Smoothed hand model wrist − pose wrist per side, body units.
+    hand_offset: [(f32, f32); 2],
     /// A T-pose calibration in progress.
     calibration: Option<Calibration>,
     /// Debug CSV (env `OXR_VR_LOG=<file>`), see [`HandPlacer::with_log`].
@@ -238,6 +259,7 @@ impl Default for HandPlacer {
             arms: [DEFAULT_ARM; 2],
             forward: [None; 2],
             unit: None,
+            hand_offset: [(0.0, 0.0); 2],
             calibration: None,
             log: None,
         }
@@ -272,9 +294,21 @@ impl HandPlacer {
     }
 
     /// The hand positions in `pose` for a person `height` meters tall, with
-    /// the sideways distance scaled by `width_scale` (1.0 = as measured). A
+    /// the sideways distance scaled by `width_scale` and the forward one by
+    /// `reach_scale` (1.0 = as measured; see [`DEFAULT_REACH_SCALE`]). A
     /// hand is missing when its wrist or shoulders aren't visible.
-    pub fn place(&mut self, pose: &Pose, height: f32, width_scale: f32) -> HandPositions {
+    /// `hand_wrists` are the hand model's wrists (frame pixels, per side, if
+    /// found): they shift the hand by the smoothed offset to the pose's
+    /// wrist, and place it while the pose lost the wrist. The depth stays
+    /// from the pose's wrist, as calibrated.
+    pub fn place(
+        &mut self,
+        pose: &Pose,
+        hand_wrists: [Option<(f32, f32)>; 2],
+        height: f32,
+        width_scale: f32,
+        reach_scale: f32,
+    ) -> HandPositions {
         let mut out = [None; 2];
         let Some(frame_unit) = body_unit(pose) else {
             return out;
@@ -307,20 +341,48 @@ impl HandPlacer {
                 Side::Right => [Joint::RightShoulder, Joint::RightElbow, Joint::RightWrist],
             }
             .map(|j| pose.joint(j));
-            if wrist.score < MIN_SCORE {
-                self.forward[side as usize] = None;
+            let i = side as usize;
+            let hand = hand_wrists[i].filter(|&h| self.hand_belongs(side, elbow, wrist, h, unit));
+            let (point, wrist) = if wrist.score >= MIN_SCORE {
+                let (target, share) = match hand {
+                    Some(h) => (
+                        ((h.0 - wrist.x) / unit, (h.1 - wrist.y) / unit),
+                        HAND_OFFSET_FOLLOW,
+                    ),
+                    None => ((0.0, 0.0), HAND_OFFSET_FADE),
+                };
+                let o = &mut self.hand_offset[i];
+                o.0 += (target.0 - o.0) * share;
+                o.1 += (target.1 - o.1) * share;
+                ((wrist.x + o.0 * unit, wrist.y + o.1 * unit), wrist)
+            } else if let Some(h) = hand {
+                let found = Keypoint {
+                    x: h.0,
+                    y: h.1,
+                    score: MIN_SCORE,
+                };
+                // Where the pose's wrist would be, for the depth.
+                let o = self.hand_offset[i];
+                let w = Keypoint {
+                    x: h.0 - o.0 * unit,
+                    y: h.1 - o.1 * unit,
+                    ..found
+                };
+                (h, w)
+            } else {
+                self.forward[i] = None;
                 continue;
-            }
+            };
             let raw = self.depth_units(side, shoulder, elbow, wrist, unit) * meters_per_unit;
             let smoothed = &mut self.forward[side as usize];
             let forward = smoothed.map_or(raw, |f| f + (raw - f) * FORWARD_SMOOTHING);
             *smoothed = Some(forward);
-            let forward = forward.min(body_distance * MAX_DEPTH_SHARE);
+            let forward = (forward * reach_scale).min(body_distance * MAX_DEPTH_SHARE);
             // Undo the perspective: closer means magnified about the center.
             let shrink = (body_distance - forward) / body_distance;
             let seen = (
-                center.0 + (wrist.x - center.0) * shrink,
-                center.1 + (wrist.y - center.1) * shrink,
+                center.0 + (point.0 - center.0) * shrink,
+                center.1 + (point.1 - center.1) * shrink,
             );
             // The camera faces the person: their right is the image's left.
             let x = (shoulders.0 - seen.0) * meters_per_px * width_scale;
@@ -363,6 +425,47 @@ impl HandPlacer {
             return depth(arm[0] + arm[1], seen(shoulder, wrist));
         }
         depth(arm[0], seen(shoulder, elbow)) + depth(arm[1], seen(elbow, wrist))
+    }
+
+    /// Whether the hand model's wrist `at` (frame pixels) belongs to this
+    /// arm: at most `HAND_WRIST_REACH` forearms from the elbow, or, without
+    /// an elbow, within `HAND_WRIST_NEAR` of the pose's wrist.
+    fn hand_belongs(
+        &self,
+        side: Side,
+        elbow: Keypoint,
+        wrist: Keypoint,
+        at: (f32, f32),
+        unit: f32,
+    ) -> bool {
+        let away = |k: Keypoint| (k.x - at.0).hypot(k.y - at.1) / unit;
+        if elbow.score >= MIN_SCORE {
+            away(elbow) <= HAND_WRIST_REACH * self.arms[side as usize][1]
+        } else {
+            wrist.score >= MIN_SCORE && away(wrist) <= HAND_WRIST_NEAR
+        }
+    }
+
+    /// The arm segments per side, `[upper arm, forearm]` in body units.
+    pub fn arms(&self) -> [[f32; 2]; 2] {
+        self.arms
+    }
+
+    /// Uses saved arm segments (from [`HandPlacer::arms`] after a
+    /// calibration), if they are plausible. Returns whether they were taken.
+    pub fn set_arms(&mut self, arms: [[f32; 2]; 2]) -> bool {
+        let plausible = arms
+            .iter()
+            .flatten()
+            .zip(DEFAULT_ARM.iter().cycle())
+            .all(|(&a, &d)| {
+                a.is_finite() && a <= d * CALIBRATION_PLAUSIBLE && a >= d / CALIBRATION_PLAUSIBLE
+            });
+        if plausible {
+            self.arms = arms;
+            self.forward = [None; 2];
+        }
+        plausible
     }
 
     /// Starts (or restarts) a T-pose calibration: waiting for a good
@@ -858,6 +961,58 @@ mod tests {
     }
 
     #[test]
+    fn the_hand_models_wrist_shifts_the_hand_on_its_own_arm() {
+        // `standing`: right elbow (255, 150), wrist (255, 200), unit 100 px;
+        // forearm 0.5 body units, so the hand's wrist may be 0.7 from the elbow.
+        let p = standing();
+        let alone = learned().place(&p, NO_HANDS, 1.75, 1.0, 1.0)[RIGHT].unwrap();
+        let hand = [None, Some((245.0, 200.0))]; // 0.1 units further out
+        let mut placer = learned();
+        let first = placer.place(&p, hand, 1.75, 1.0, 1.0)[RIGHT].unwrap();
+        let mut later = first;
+        for _ in 0..30 {
+            later = placer.place(&p, hand, 1.75, 1.0, 1.0)[RIGHT].unwrap();
+        }
+        let m = TORSO_PER_HEIGHT * 1.75 / 100.0; // meters per pixel at the body
+        assert!(
+            first[0] > alone[0] && first[0] < alone[0] + 10.0 * m,
+            "eases in"
+        );
+        assert!(
+            (later[0] - alone[0] - 10.0 * m).abs() < 0.2 * m * 10.0,
+            "then follows"
+        );
+        assert_eq!(later[2], alone[2], "depth from the pose's wrist");
+        // The hand gone: the offset fades back to the pose's wrist.
+        for _ in 0..120 {
+            later = placer.place(&p, NO_HANDS, 1.75, 1.0, 1.0)[RIGHT].unwrap();
+        }
+        assert!((later[0] - alone[0]).abs() < 0.01 * m * 10.0);
+        // The other hand (0.9 from this elbow) is not this arm's.
+        let mut placer = learned();
+        for _ in 0..30 {
+            later = placer.place(&p, [None, Some((345.0, 200.0))], 1.75, 1.0, 1.0)[RIGHT].unwrap();
+        }
+        assert_eq!(later, alone);
+        // A wrist the pose model lost is placed by the hand model.
+        let mut lost = standing();
+        lost.keypoints[Joint::RightWrist as usize].score = 0.0;
+        assert!(learned().place(&lost, NO_HANDS, 1.75, 1.0, 1.0)[RIGHT].is_none());
+        let found = learned().place(&lost, [None, Some((255.0, 200.0))], 1.75, 1.0, 1.0)[RIGHT];
+        assert_eq!(found, Some(alone));
+    }
+
+    #[test]
+    fn saved_arm_lengths_are_taken_when_plausible() {
+        let mut placer = HandPlacer::default();
+        assert!(placer.set_arms([[0.52, 0.49], [0.48, 0.5]]));
+        assert_eq!(placer.arms(), [[0.52, 0.49], [0.48, 0.5]]);
+        assert!(!placer.set_arms([[0.52, 2.0], [0.48, 0.5]]), "too long");
+        assert!(!placer.set_arms([[0.52, f32::NAN], [0.48, 0.5]]));
+        assert_eq!(placer.arms(), [[0.52, 0.49], [0.48, 0.5]], "kept");
+    }
+
+    #[test]
     fn wrists_stay_on_their_own_track() {
         // `standing`: shoulder center (300, 100), body unit 100 px.
         let dt = 1.0 / 30.0;
@@ -1059,6 +1214,7 @@ mod tests {
         }
     }
 
+    const NO_HANDS: [Option<(f32, f32)>; 2] = [None; 2];
     const RIGHT: usize = Side::Right as usize;
     const LEFT: usize = Side::Left as usize;
 
@@ -1066,7 +1222,9 @@ mod tests {
     fn hands_are_placed_in_meters_around_the_body() {
         // Test pose: torso 100 px; a 1.75 m person has a ~0.51 m torso.
         let mut p = standing();
-        let [l, r] = learned().place(&p, 1.75, 1.0).map(Option::unwrap);
+        let [l, r] = learned()
+            .place(&p, NO_HANDS, 1.75, 1.0, 1.0)
+            .map(Option::unwrap);
         // Hanging arms: wrists 45 px beside the shoulder center.
         assert!(
             r[0] > 0.0 && l[0] < 0.0,
@@ -1081,11 +1239,11 @@ mod tests {
         // Right arm raised straight up: the hand is above the head.
         set(&mut p, Joint::RightElbow, 260.0, 50.0);
         set(&mut p, Joint::RightWrist, 260.0, 0.0);
-        let r = learned().place(&p, 1.75, 1.0)[RIGHT].unwrap();
+        let r = learned().place(&p, NO_HANDS, 1.75, 1.0, 1.0)[RIGHT].unwrap();
         assert!(r[1] > 0.0, "{r:?}");
         // A hidden wrist is left out.
         p.keypoints[Joint::LeftWrist as usize].score = 0.0;
-        assert!(learned().place(&p, 1.75, 1.0)[LEFT].is_none());
+        assert!(learned().place(&p, NO_HANDS, 1.75, 1.0, 1.0)[LEFT].is_none());
     }
 
     #[test]
@@ -1094,7 +1252,7 @@ mod tests {
         // The whole right arm hides behind the shoulder point.
         set(&mut p, Joint::RightElbow, 260.0, 100.0);
         set(&mut p, Joint::RightWrist, 260.0, 100.0);
-        let r = learned().place(&p, 1.75, 1.0)[RIGHT].unwrap();
+        let r = learned().place(&p, NO_HANDS, 1.75, 1.0, 1.0)[RIGHT].unwrap();
         let dead_zone = (1.0 - DEPTH_MARGIN * DEPTH_MARGIN).sqrt();
         let arm_m = (5f32.hypot(50.0) / 100.0 + 0.5) * dead_zone * TORSO_PER_HEIGHT * 1.75;
         assert!((r[2] - arm_m).abs() < 1e-3, "{r:?}");
@@ -1110,7 +1268,7 @@ mod tests {
         // Forearm seen at 30 of 50 px: 40 px (0.4 units) toward the camera,
         // minus the dead zone.
         set(&mut p, Joint::RightWrist, 255.0, 180.0);
-        let r = learned().place(&p, 1.75, 1.0)[RIGHT].unwrap();
+        let r = learned().place(&p, NO_HANDS, 1.75, 1.0, 1.0)[RIGHT].unwrap();
         let margin = DEPTH_MARGIN * 0.5;
         let expected = (0.4f32 * 0.4 - margin * margin).sqrt() * TORSO_PER_HEIGHT * 1.75;
         assert!((r[2] - expected).abs() < 1e-3, "{r:?}");
@@ -1224,13 +1382,13 @@ mod tests {
     #[test]
     fn the_body_unit_is_averaged() {
         let mut placer = learned();
-        placer.place(&standing(), 1.75, 1.0);
+        placer.place(&standing(), NO_HANDS, 1.75, 1.0, 1.0);
         // Shoulders shrugged 10 px: the torso looks 10 % longer for a frame.
         let mut p = standing();
         for j in [Joint::LeftShoulder, Joint::RightShoulder] {
             p.keypoints[j as usize].y -= 10.0;
         }
-        placer.place(&p, 1.75, 1.0);
+        placer.place(&p, NO_HANDS, 1.75, 1.0, 1.0);
         let unit = placer.unit.unwrap();
         assert!(unit > 100.0 && unit < 101.0, "{unit}");
     }
@@ -1239,26 +1397,37 @@ mod tests {
     fn forward_distance_is_smoothed() {
         let mut placer = learned();
         let mut p = standing();
-        placer.place(&p, 1.75, 1.0);
+        placer.place(&p, NO_HANDS, 1.75, 1.0, 1.0);
         set(&mut p, Joint::RightElbow, 260.0, 100.0);
         set(&mut p, Joint::RightWrist, 260.0, 100.0);
-        let jumped = learned().place(&p, 1.75, 1.0)[RIGHT].unwrap()[2];
-        let first = placer.place(&p, 1.75, 1.0)[RIGHT].unwrap()[2];
+        let jumped = learned().place(&p, NO_HANDS, 1.75, 1.0, 1.0)[RIGHT].unwrap()[2];
+        let first = placer.place(&p, NO_HANDS, 1.75, 1.0, 1.0)[RIGHT].unwrap()[2];
         assert!(first > 0.0 && first < jumped * 0.5, "{first} vs {jumped}");
         for _ in 0..30 {
-            placer.place(&p, 1.75, 1.0);
+            placer.place(&p, NO_HANDS, 1.75, 1.0, 1.0);
         }
-        let settled = placer.place(&p, 1.75, 1.0)[RIGHT].unwrap()[2];
+        let settled = placer.place(&p, NO_HANDS, 1.75, 1.0, 1.0)[RIGHT].unwrap()[2];
         assert!((settled - jumped).abs() < 1e-3);
     }
 
     #[test]
     fn width_scale_only_changes_the_sideways_distance() {
         let p = standing();
-        let full = learned().place(&p, 1.75, 1.0)[RIGHT].unwrap();
-        let half = learned().place(&p, 1.75, 0.5)[RIGHT].unwrap();
+        let full = learned().place(&p, NO_HANDS, 1.75, 1.0, 1.0)[RIGHT].unwrap();
+        let half = learned().place(&p, NO_HANDS, 1.75, 0.5, 1.0)[RIGHT].unwrap();
         assert!((half[0] - full[0] / 2.0).abs() < 1e-6);
         assert_eq!((half[1], half[2]), (full[1], full[2]));
+    }
+
+    #[test]
+    fn reach_scale_stretches_the_forward_distance() {
+        // Forearm seen at 0.2 of its 0.5 body units: reaching forward.
+        let mut p = standing();
+        set(&mut p, Joint::RightWrist, 255.0, 170.0);
+        let full = learned().place(&p, NO_HANDS, 1.75, 1.0, 1.0)[RIGHT].unwrap();
+        let more = learned().place(&p, NO_HANDS, 1.75, 1.0, 1.5)[RIGHT].unwrap();
+        assert!(full[2] > 0.1);
+        assert!((more[2] - full[2] * 1.5).abs() < 1e-6);
     }
 
     #[test]

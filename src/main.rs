@@ -75,6 +75,7 @@ struct App {
     body_height: f32,
     /// Scale of the hands' sideways distance in VR (1.0 = as measured).
     vr_width_scale: f32,
+    vr_reach_scale: f32,
     /// Assumed camera delay for VR prediction, milliseconds.
     vr_prediction_ms: f32,
     vr_smoothing: f32,
@@ -176,6 +177,7 @@ impl App {
             vr_enabled: false,
             body_height: settings::load_body_height().unwrap_or(1.75),
             vr_width_scale: settings::load_vr_width_scale().unwrap_or(1.0),
+            vr_reach_scale: settings::load_vr_reach_scale().unwrap_or(vr::DEFAULT_REACH_SCALE),
             vr_prediction_ms: settings::load_vr_prediction_ms().unwrap_or(50.0),
             vr_smoothing: settings::load_vr_smoothing().unwrap_or(vr::DEFAULT_SMOOTHING),
             vr_calibrate: false,
@@ -473,6 +475,7 @@ impl App {
             s.vr_enabled = self.vr_enabled;
             s.body_height = self.body_height;
             s.vr_width_scale = self.vr_width_scale;
+            s.vr_reach_scale = self.vr_reach_scale;
             s.vr_prediction_ms = self.vr_prediction_ms;
             s.vr_smoothing = self.vr_smoothing;
             s.vr_calibrate |= std::mem::take(&mut self.vr_calibrate);
@@ -596,6 +599,24 @@ impl eframe::App for App {
                     if width.changed() {
                         self.vr_width_scale = percent / 100.0;
                         settings::save_vr_width_scale(self.vr_width_scale);
+                    }
+                    ui.label("Reach");
+                    let mut percent = self.vr_reach_scale * 100.0;
+                    let reach = ui
+                        .add(
+                            egui::DragValue::new(&mut percent)
+                                .speed(1.0)
+                                .range(50.0..=200.0)
+                                .fixed_decimals(0)
+                                .suffix(" %"),
+                        )
+                        .on_hover_text(
+                            "Scales how far forward the controllers go: raise it if your \
+                             VR arms feel too short",
+                        );
+                    if reach.changed() {
+                        self.vr_reach_scale = percent / 100.0;
+                        settings::save_vr_reach_scale(self.vr_reach_scale);
                     }
                     ui.label("Prediction");
                     let prediction = ui

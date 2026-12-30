@@ -10,8 +10,10 @@ const LAST_CAMERA_FILE: &str = "last-camera";
 const LAST_PROFILE_FILE: &str = "last-profile";
 const BODY_HEIGHT_FILE: &str = "body-height";
 const VR_WIDTH_SCALE_FILE: &str = "vr-width-scale";
+const VR_REACH_SCALE_FILE: &str = "vr-reach-scale";
 const VR_PREDICTION_FILE: &str = "vr-prediction-ms";
 const VR_SMOOTHING_FILE: &str = "vr-smoothing";
+const VR_ARMS_FILE: &str = "vr-arms";
 
 pub fn config_dir() -> Option<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
@@ -66,6 +68,15 @@ pub fn save_vr_width_scale(scale: f32) {
     save(VR_WIDTH_SCALE_FILE, &format!("{scale:.2}"));
 }
 
+/// Scale of the hands' forward distance in VR (1.0 = as measured), if saved.
+pub fn load_vr_reach_scale() -> Option<f32> {
+    load(VR_REACH_SCALE_FILE)?.parse().ok()
+}
+
+pub fn save_vr_reach_scale(scale: f32) {
+    save(VR_REACH_SCALE_FILE, &format!("{scale:.2}"));
+}
+
 /// Assumed camera delay in milliseconds for VR prediction, if saved.
 pub fn load_vr_prediction_ms() -> Option<f32> {
     load(VR_PREDICTION_FILE)?.parse().ok()
@@ -82,6 +93,23 @@ pub fn load_vr_smoothing() -> Option<f32> {
 
 pub fn save_vr_smoothing(value: f32) {
     save(VR_SMOOTHING_FILE, &format!("{value:.2}"));
+}
+
+/// The calibrated arm segments per side, `[upper arm, forearm]` in body
+/// units (left, right), if saved.
+pub fn load_vr_arms() -> Option<[[f32; 2]; 2]> {
+    let v: Vec<f32> = load(VR_ARMS_FILE)?
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let [a, b, c, d] = v[..] else { return None };
+    Some([[a, b], [c, d]])
+}
+
+pub fn save_vr_arms(arms: [[f32; 2]; 2]) {
+    let [[a, b], [c, d]] = arms;
+    save(VR_ARMS_FILE, &format!("{a:.3} {b:.3} {c:.3} {d:.3}"));
 }
 
 /// Name of the mapping profile used last, if one was saved.
