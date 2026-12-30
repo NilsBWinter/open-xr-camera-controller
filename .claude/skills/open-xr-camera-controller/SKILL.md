@@ -326,6 +326,21 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   level and out, hips visible; median; plausibility check), averaged body unit, dead zone `DEPTH_MARGIN` 0.25,
   smoothing. MoveNet arm segments are shorter relative to the torso than anatomy tables (0.50 + 0.47 torso lengths,
   not 0.64 + 0.50). Replay a recorded log offline in Python to tune constants before asking for a new live test.
+  **Update 2026-12-30 (`feature/torso-turn`): learning works with strict frame checks.** The T-pose measured the
+  arms ~20 % short in every recording (hanging upper arm 0.52–0.59 vs 0.47, forearm 0.46–0.50 vs 0.39–0.43), which
+  was the real reason Reach 130 % felt right. Now each segment grows (never shrinks) toward the 80th percentile of
+  its last 150 seen lengths, only in frames with hips **and knees** visible, the body unit within 5 % of its average,
+  the torso upright and the shoulder width 0.55–0.85 torso lengths (facing is 0.64–0.72; sideways drops to ~0.15,
+  bending/sitting rises to ~1.5), elbow + wrist score ≥ 0.5; both sides take the longer length (the right wrist is
+  seen worse and learned a 15 % shorter forearm, "right arm felt shorter"). Without the knee and shoulder-width
+  checks the replay still ran away to the cap. Learned lengths aren't saved (grow-only + saving would ratchet);
+  the calibration is the floor. Dead zone 0.25 → 0.3 (longer arms let hanging arms reach 10–20 cm), Reach default
+  100 %. User-tested: reach feels good at 100 %, both arms equal.
+- **Uncertain pose wrists (2026-12-30):** with the hands in front of the torso MoveNet's wrist score hovers around
+  0.3 and sits ~0.25 bu off the hand model's wrist; switching between them made the hands jump. Below score 0.5 the
+  hand model's wrist places the hand (when found) and the offset isn't learned. `WristGuard` follows a fast jump at
+  once when the hand model's wrist is within 0.25 bu of it (holding then snapping looked like a jump). User-tested:
+  jumping gone.
 - **Hand skeletons (5d, 2026-12-21):** SteamVR itself (dashboard, compositor) **never draws skeletal hands**, not
   even for real Index controllers; only apps with skeletal input do (SteamVR Home is Windows-only). Apps also bind
   input only for controller types they know: our own type logged "has no configured binding", so the driver presents
@@ -497,6 +512,7 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   lock (user idea) and step lock. All thresholds from logged user data (`OXR_SIGNAL_LOG`).
 - 2026-12-21: VR (5): own thin C++ OpenVR driver + Rust app over local UDP (no maintained Rust driver crate; hobo_vr
   has Linux issues). Support both headset-relative and no-headset placement (user).
+- 2026-12-30: `feature/torso-turn` step A: arm lengths learned while playing (strict reliable-frame checks, grow-only, symmetric), dead zone 0.3, Reach default 100 %, hand model places uncertain wrists, guard follows confirmed fast moves. Step B next: torso-turn compensation (shoulder depth offset from the shoulder-width ratio, direction from the nose).
 - 2026-12-30: v0.22.1: head-top estimate from the face keypoints (eyes/ears/nose), fallback 0.65 body units; the signal log also records nose and eyes.
 - 2026-12-30: v0.22.0: spoken placement + calibration hints on the headset (espeak-ng + pw-play to the "Index HMD" sink; Windows: System.Speech). **The app must also work on Windows (user, 2026-12-30):** new platform code gets a `cfg(windows)` path; full port (ViGEm gamepad, driver .dll, settings path) is a later step.
 - 2026-12-30: v0.21.0: VR hand position from the hand model's wrist (smoothed offset, depth still from the pose wrist), saved arm calibration, Reach scale (130 %). Debug signal log gained joint x/y columns.

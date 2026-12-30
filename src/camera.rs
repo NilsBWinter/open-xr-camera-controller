@@ -465,7 +465,7 @@ fn capture_loop(
                     .map(|h| h.landmarks[crate::hand::landmark::WRIST])
             });
             let positions = pose.as_ref().map_or([None; 2], |p| {
-                let p = wrists.check(p, dt);
+                let p = wrists.check(p, hand_wrists, dt);
                 placer.place(
                     &p,
                     hand_wrists,
