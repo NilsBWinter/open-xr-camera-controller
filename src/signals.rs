@@ -71,6 +71,10 @@ pub enum Signal {
     ///
     /// [`Mapper`]: crate::mapping::Mapper
     Jump,
+    /// Walking by stepping in place: 1 after a step (one foot lifted and put
+    /// down at the same spot), ramping to 0 about 1 s after the last one.
+    /// Stateful like [`Signal::Jump`] (see `motion::FloorTracker`).
+    Walk,
     /// Squat: hip height over knee height, both measured up from the ankle
     /// (~2 standing, ~1 deep squat). The straighter leg counts, so bending
     /// one leg (a step) isn't a squat. Works from the front, where the knees
@@ -139,6 +143,7 @@ impl Signal {
             Self::BodyX,
             Self::HeadX,
             Self::Jump,
+            Self::Walk,
             Self::Squat,
             Self::ShoulderHeight,
             Self::Lean,
@@ -174,6 +179,7 @@ impl Signal {
             Self::BodyX => "body_x".into(),
             Self::HeadX => "head_x".into(),
             Self::Jump => "jump".into(),
+            Self::Walk => "walk".into(),
             Self::Squat => "squat".into(),
             Self::ShoulderHeight => "shoulder_height".into(),
             Self::Lean => "lean".into(),
@@ -200,6 +206,7 @@ impl Signal {
             Self::BodyX => "Body position X".into(),
             Self::HeadX => "Head position X".into(),
             Self::Jump => "Jump (feet off floor)".into(),
+            Self::Walk => "Walk (step in place)".into(),
             Self::Squat => "Squat (hip/knee height)".into(),
             Self::ShoulderHeight => "Shoulder height".into(),
             Self::Lean => "Lean sideways".into(),
@@ -227,6 +234,7 @@ impl Signal {
             | Self::BodyX
             | Self::HeadX
             | Self::Squat
+            | Self::Walk
             | Self::FingerCurl(..)
             | Self::GripCurl(_) => "",
             Self::ShoulderHeight => " sw",
@@ -295,7 +303,7 @@ impl Signal {
                 };
                 frame_x(pose, x)
             }
-            Self::Jump => None, // stateful: see `motion::FloorTracker`
+            Self::Jump | Self::Walk => None, // stateful: see `motion::FloorTracker`
             // From the hand model, see `Mapper::update`.
             Self::HandOpen(_) | Self::FingerCurl(..) | Self::GripCurl(_) => None,
             Self::ShoulderHeight => {

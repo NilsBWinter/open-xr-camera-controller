@@ -541,6 +541,7 @@ impl SignalLog {
             header.extend(bindings.iter().map(|b| format!("out {}", b.target.label())));
             header.extend(Self::EXTRA.iter().map(|s| s.name()));
             header.extend(["feet rise".to_string(), "jump (shoulder rise)".to_string()]);
+            header.extend(["foot rise L".to_string(), "foot rise R".to_string()]);
             header.extend([
                 "raw wrist gap (bu)".to_string(),
                 "raw wrist L below shoulders (bu)".to_string(),
@@ -569,6 +570,9 @@ impl SignalLog {
         );
         row.push(fmt(pose.and_then(|p| floor.feet_rise(p))));
         row.push(fmt(pose.and_then(|p| floor.jump(p))));
+        let rises = pose.map_or([None; 2], |p| floor.foot_rises(p));
+        row.push(fmt(rises[0]));
+        row.push(fmt(rises[1]));
         // Wrist geometry for the arms-crossed gesture, ignoring confidence
         // (logged separately), so thresholds can be tuned from low scores.
         let raw = pose.and_then(|p| {
