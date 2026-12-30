@@ -22,8 +22,14 @@ use crate::signals::body_unit;
 const T_POSE_SPAN: f32 = 2.65;
 /// The T-pose may fill at most this share of the frame width.
 const MAX_SPAN_SHARE: f32 = 0.9;
-/// Top of the head above the shoulder line, in body units.
-const HEAD_ABOVE_SHOULDERS: f32 = 0.9;
+/// Top of the head above the eyes (or ears, or nose), as a share of their
+/// height above the shoulder line: eyes ~0.12 m below the top, ~0.2 m
+/// above the shoulders.
+const HEAD_ABOVE_FACE: f32 = 0.6;
+/// Without a face point: top of the head above the shoulder line, in body
+/// units (~0.33 m of a 0.52 m torso). It was 0.9 (~0.47 m), and "step
+/// back" came even with the head well in view (mark test 2026-12-30).
+const HEAD_ABOVE_SHOULDERS: f32 = 0.65;
 /// Margin to the top and bottom edge, share of the frame height.
 const EDGE_MARGIN: f32 = 0.03;
 /// Smaller torsos (share of the frame height) give noisy keypoints.
@@ -150,7 +156,24 @@ impl Measures {
         let (w, h) = (pose.frame_width, pose.frame_height);
         let distance = match (hips, body_unit(pose)) {
             ([Some(lh), Some(rh)], Some(unit)) => {
-                let head_top = shoulder_y - HEAD_ABOVE_SHOULDERS * unit;
+                // The highest face point seen; the eyes and ears are about
+                // level, the nose a bit lower (an estimate that's less strict).
+                let face = [
+                    Joint::LeftEye,
+                    Joint::RightEye,
+                    Joint::LeftEar,
+                    Joint::RightEar,
+                ]
+                .into_iter()
+                .filter_map(seen)
+                .map(|k| k.y)
+                .reduce(f32::min)
+                .or_else(|| seen(Joint::Nose).map(|k| k.y))
+                .filter(|&y| y < shoulder_y);
+                let head_top = match face {
+                    Some(y) => y - HEAD_ABOVE_FACE * (shoulder_y - y),
+                    None => shoulder_y - HEAD_ABOVE_SHOULDERS * unit,
+                };
                 let hips_y = (lh.y + rh.y) / 2.0;
                 if T_POSE_SPAN * unit > MAX_SPAN_SHARE * w
                     || head_top < EDGE_MARGIN * h
@@ -237,6 +260,31 @@ mod tests {
         assert!(g.ready());
         g.update(None, 0.03);
         assert!(!g.ready(), "losing the person resets the hold");
+    }
+
+    #[test]
+    fn the_head_top_comes_from_the_face() {
+        // Shoulders at y 77, the top margin is 14.4 px: 0.65 torso lengths
+        // (65 px) don't fit, so without a face point it asks to step back.
+        let high = |face: bool| {
+            let mut p = placed();
+            p.keypoints.iter_mut().for_each(|k| k.y -= 73.0);
+            p.keypoints[Joint::Nose as usize].score = 0.0;
+            if face {
+                set(&mut p, Joint::LeftEye, 330.0, 39.0);
+                set(&mut p, Joint::RightEye, 310.0, 40.0);
+            }
+            p
+        };
+        assert_eq!(check(&high(false)).distance, Some("step back"));
+        // Eyes 38 px above the shoulders (~0.2 m of a 0.52 m torso): the top
+        // is ~23 px above them, at y 16, in view.
+        assert_eq!(check(&high(true)).distance, None);
+        let mut cut = high(true);
+        for j in [Joint::LeftEye, Joint::RightEye] {
+            cut.keypoints[j as usize].y -= 10.0;
+        }
+        assert_eq!(check(&cut).distance, Some("step back"), "head cut off");
     }
 
     #[test]
