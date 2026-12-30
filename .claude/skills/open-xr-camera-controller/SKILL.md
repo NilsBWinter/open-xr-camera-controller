@@ -61,6 +61,11 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   If a branch has unsigned commits, re-sign it with `git rebase --force-rebase <base>` and force-push
   **that feature branch only** (`--force-with-lease`).
 - `Cargo.lock` is committed (this is a binary crate).
+- **Release packages (user request 2026-12-30):** `.github/workflows/release.yml` builds
+  `scripts/package-linux.sh` (ubuntu-22.04, tar.gz) and `scripts/package-windows.ps1` (windows-latest,
+  MSVC, zip); pushing a `vX.Y.Z` tag attaches both to a new GitHub release (`gh release create
+  --generate-notes`). Pull requests and manual runs only keep them as workflow artifacts. Packages
+  contain the app, the driver folder `oxr_camera/`, the models, the registration script and licenses.
 - Remote: `origin` = GitHub `NilsBWinter/open-xr-camera-controller`, `gh` CLI is authenticated.
 
 ## Roadmap
@@ -282,6 +287,22 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - **`[profile.dev.package."*"] opt-level = 3`** in Cargo.toml: dependency code (JPEG
   decoding, later the model runtime) is unusably slow unoptimized; our own crate stays a fast debug build.
 - Rust edition 2024 (let-chains are available).
+
+## Windows (port started 2026-12-30, branch `feature/windows`)
+
+- The user tests on the same PC via dual boot; Windows builds come from the release workflow
+  (download on Windows). Local: `cargo check --target x86_64-pc-windows-gnu` (MinGW + nasm installed).
+- **The SteamVR driver must be built with MSVC, never MinGW:** GCC passes a returned struct's hidden
+  pointer in RCX and `this` in RDX, MSVC the other way round, so `DriverPose_t GetPose()` called by
+  SteamVR would write over the driver's object (checked in GCC 13's assembly). The app `.exe` is fine
+  with either (it talks to the driver over UDP only).
+- ONNX Runtime on Windows: `ort` feature `load-dynamic`, Microsoft's `onnxruntime.dll` 1.31.0 (CPU,
+  pinned SHA-256 in `package-windows.ps1`) loaded explicitly from the exe's folder (Windows 11 has an
+  older one in System32). pyke's prebuilt ort has no plain CPU build for MSVC (only DirectML etc.) and
+  none for windows-gnu.
+- Platform code: gamepad = `gamepad/uinput.rs` (Linux) or `gamepad/unsupported.rs` (Windows, until
+  ViGEm); settings in `%APPDATA%`; models also found next to the exe (`pose::find_file`); driver
+  sockets via Winsock; `scripts/register-vr-driver.ps1` uses SteamVR's `vrpathreg.exe adddriver`.
 
 ## Environment facts (developer machine, Linux)
 
