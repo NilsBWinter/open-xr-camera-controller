@@ -402,6 +402,19 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   `export PATH="$HOME/.cargo/bin:$PATH";`.
 - `v4l2-ctl` is not installed; probe formats with nokhwa's `compatible_camera_formats()` instead.
 
+## Environment facts (Windows test machine, 2026-12-31)
+
+- Windows 11, Rust 1.101, Git Bash + PowerShell (PowerShell messages are German). Same PC-LM1E webcam (nokhwa
+  index 1 here, MSMF backend; status bar shows "@ 1 fps" as the format rate, actual ~30 fps). Debug build: pose ≈ 11 ms.
+- **Builds since `feature/windows-build`:** `evdev` is a Linux-only dependency; `gamepad.rs` keeps `GamepadState`
+  shared (buttons by `Target`, `AXIS_COUNT`), the uinput device + evdev codes are `cfg(target_os = "linux")`, other
+  systems get a stub `VirtualGamepad::create()` → "not supported on this system yet" (ViGEm planned).
+  `pad_monitor` prints a note off Linux. Settings/presets: `%APPDATA%\open-xr-camera-controller\` (unless
+  `XDG_CONFIG_HOME` is set). Models: `bash scripts/download-models.sh` works in Git Bash.
+- No Pillow: convert `OXR_SCREENSHOT_DIR` PPMs with a small pure-Python PNG writer (zlib + struct).
+- Not set up yet on this machine: `gh` CLI, commit signing (only `~/.ssh/id_ed25519` exists; must be a GitHub
+  signing key before pushing).
+
 ## Gotchas
 
 - An early test capturing the 3D camera at 1920x960@54 MJPEG in a debug build exited with
@@ -505,6 +518,9 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 
 ## Decision log
 
+- 2026-12-31: Testing moves to a Windows machine (user). First step `feature/windows-build`: compile and run on
+  Windows with the gamepad stubbed; tracking, UI, VR UDP output and voice need no changes. Next candidates: ViGEm
+  gamepad, Windows build of the SteamVR driver (.dll).
 - 2026-12-20: Work in small, user-guided steps; first deliverable is a webcam viewer UI.
 - 2026-12-20: Chose egui/eframe for UI, nokhwa for capture, background capture thread
   keeping only the newest frame, ~640x480 target resolution.

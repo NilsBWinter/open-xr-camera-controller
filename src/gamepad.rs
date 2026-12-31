@@ -1,4 +1,5 @@
-//! Virtual gamepad output via Linux uinput.
+//! Virtual gamepad output via Linux uinput (other systems: not yet, the
+//! create call reports that; Windows will get a ViGEm backend).
 //!
 //! Creates a kernel input device that looks like an Xbox 360 controller, so
 //! games, SDL and Steam recognize it with the usual button layout. The mapping
@@ -10,6 +11,7 @@
 
 use std::io;
 
+#[cfg(target_os = "linux")]
 use evdev::{
     AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, EventType, InputEvent, InputId, KeyCode,
     UinputAbsSetup, uinput::VirtualDevice,
@@ -17,32 +19,55 @@ use evdev::{
 
 use crate::mapping::{Binding, ControlState, Target};
 
+#[cfg(target_os = "linux")]
 pub const DEVICE_NAME: &str = "Open XR Camera Controller";
 
 /// Xbox 360 controller USB ids: the layout every game and SDL know.
+#[cfg(target_os = "linux")]
 const VENDOR_MICROSOFT: u16 = 0x045e;
+#[cfg(target_os = "linux")]
 const PRODUCT_XBOX360: u16 = 0x028e;
 
-const BUTTONS: [(Target, KeyCode); 8] = [
-    (Target::A, KeyCode::BTN_SOUTH),
-    (Target::B, KeyCode::BTN_EAST),
-    (Target::X, KeyCode::BTN_NORTH),
-    (Target::Y, KeyCode::BTN_WEST),
-    (Target::LeftBumper, KeyCode::BTN_TL),
-    (Target::RightBumper, KeyCode::BTN_TR),
-    (Target::Start, KeyCode::BTN_START),
-    (Target::Select, KeyCode::BTN_SELECT),
+/// Button order in [`GamepadState::buttons`].
+const BUTTONS: [Target; 8] = [
+    Target::A,
+    Target::B,
+    Target::X,
+    Target::Y,
+    Target::LeftBumper,
+    Target::RightBumper,
+    Target::Start,
+    Target::Select,
+];
+
+/// Kernel key codes, in [`BUTTONS`] order.
+#[cfg(target_os = "linux")]
+const KEYS: [KeyCode; BUTTONS.len()] = [
+    KeyCode::BTN_SOUTH,
+    KeyCode::BTN_EAST,
+    KeyCode::BTN_NORTH,
+    KeyCode::BTN_WEST,
+    KeyCode::BTN_TL,
+    KeyCode::BTN_TR,
+    KeyCode::BTN_START,
+    KeyCode::BTN_SELECT,
 ];
 
 /// Advertised but never pressed: an Xbox pad has them, and SDL/Steam use the
 /// full set to recognize the controller type.
+#[cfg(target_os = "linux")]
 const EXTRA_KEYS: [KeyCode; 3] = [KeyCode::BTN_MODE, KeyCode::BTN_THUMBL, KeyCode::BTN_THUMBR];
 
 const STICK_MAX: i32 = 32767;
 const TRIGGER_MAX: i32 = 255;
 
-/// Axis order in [`GamepadState::axes`].
-const AXES: [AbsoluteAxisCode; 8] = [
+/// Number of axes in [`GamepadState::axes`]: left stick X/Y, right stick
+/// X/Y, left/right trigger, D-pad X/Y.
+const AXIS_COUNT: usize = 8;
+
+/// Kernel axis codes, in [`GamepadState::axes`] order.
+#[cfg(target_os = "linux")]
+const AXES: [AbsoluteAxisCode; AXIS_COUNT] = [
     AbsoluteAxisCode::ABS_X,
     AbsoluteAxisCode::ABS_Y,
     AbsoluteAxisCode::ABS_RX,
@@ -60,7 +85,7 @@ pub struct GamepadState {
     pub buttons: [bool; BUTTONS.len()],
     /// Values in [`AXES`] order: sticks ±32767 (evdev: + = right / down),
     /// triggers 0..255, D-pad hat -1..1.
-    pub axes: [i32; AXES.len()],
+    pub axes: [i32; AXIS_COUNT],
 }
 
 impl GamepadState {
@@ -76,7 +101,7 @@ impl GamepadState {
         for (b, c) in bindings.iter().zip(controls) {
             let v = c.output;
             let pressed = v > 0.5;
-            if let Some(i) = BUTTONS.iter().position(|(t, _)| *t == b.target) {
+            if let Some(i) = BUTTONS.iter().position(|t| *t == b.target) {
                 buttons[i] |= pressed;
                 continue;
             }
@@ -119,12 +144,13 @@ impl GamepadState {
     }
 
     /// Events that turn `self` into `next` (empty if nothing changed).
+    #[cfg(target_os = "linux")]
     fn diff(&self, next: &Self) -> Vec<InputEvent> {
-        let keys = BUTTONS
+        let keys = KEYS
             .iter()
             .zip(self.buttons.iter().zip(&next.buttons))
             .filter(|(_, (a, b))| a != b)
-            .map(|((_, key), (_, &b))| InputEvent::new(EventType::KEY.0, key.0, b as i32));
+            .map(|(key, (_, &b))| InputEvent::new(EventType::KEY.0, key.0, b as i32));
         let axes = AXES
             .iter()
             .zip(self.axes.iter().zip(&next.axes))
@@ -135,6 +161,7 @@ impl GamepadState {
 }
 
 /// The uinput device. Dropping it releases all inputs and removes the device.
+#[cfg(target_os = "linux")]
 pub struct VirtualGamepad {
     device: VirtualDevice,
     state: GamepadState,
@@ -142,10 +169,10 @@ pub struct VirtualGamepad {
     pub node: String,
 }
 
+#[cfg(target_os = "linux")]
 impl VirtualGamepad {
     pub fn create() -> io::Result<Self> {
-        let keys: AttributeSet<KeyCode> =
-            BUTTONS.iter().map(|(_, k)| *k).chain(EXTRA_KEYS).collect();
+        let keys: AttributeSet<KeyCode> = KEYS.iter().copied().chain(EXTRA_KEYS).collect();
         let mut builder = VirtualDevice::builder()?
             .name(DEVICE_NAME)
             .input_id(InputId::new(
@@ -188,11 +215,33 @@ impl VirtualGamepad {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for VirtualGamepad {
     fn drop(&mut self) {
         // Never leave a game with a held button, even for the moment before
         // the device disappears.
         let _ = self.set(GamepadState::default());
+    }
+}
+
+/// No virtual gamepad on this system yet: creating one reports that in the
+/// status bar, everything else (tracking, VR output) keeps working.
+#[cfg(not(target_os = "linux"))]
+pub struct VirtualGamepad {
+    pub node: String,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl VirtualGamepad {
+    pub fn create() -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "virtual gamepad not supported on this system yet",
+        ))
+    }
+
+    pub fn set(&mut self, _next: GamepadState) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -255,6 +304,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn diff_sends_only_changes() {
         let a = GamepadState::default();
         let mut b = a;
@@ -272,6 +322,7 @@ mod tests {
     /// Needs `/dev/uinput` access: `cargo test -- --ignored`.
     #[test]
     #[ignore]
+    #[cfg(target_os = "linux")]
     fn real_device_is_visible_and_emits() {
         let mut pad = VirtualGamepad::create().expect("create uinput device");
         std::thread::sleep(std::time::Duration::from_millis(300)); // udev settles

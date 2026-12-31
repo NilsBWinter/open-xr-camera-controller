@@ -124,6 +124,7 @@ fn speak_all(rx: Receiver<String>) {
 /// The speech backend; falls back (with one message) when one is missing.
 #[derive(Default)]
 struct Engine {
+    #[cfg(not(windows))]
     no_espeak: bool,
     broken: bool,
 }
@@ -198,7 +199,9 @@ fn speak_espeak(text: &str) -> std::io::Result<()> {
 }
 
 /// Product names of VR headsets as their audio port reports them (the
-/// HDMI/DisplayPort EDID name).
+/// HDMI/DisplayPort EDID name). Linux only: on Windows SteamVR switches
+/// the default audio output to the headset itself.
+#[cfg_attr(windows, allow(dead_code))]
 const HEADSET_NAMES: [&str; 1] = ["Index HMD"];
 
 /// PipeWire's sink for a connected headset's speakers, by node name.
@@ -213,6 +216,7 @@ fn headset_sink() -> Option<String> {
 
 /// The sink of a device whose active output route names a headset, in a
 /// `pw-dump` object list.
+#[cfg_attr(windows, allow(dead_code))]
 fn headset_sink_in(objects: &serde_json::Value) -> Option<String> {
     let objects = objects.as_array()?;
     let names_headset = |route: &serde_json::Value| {
