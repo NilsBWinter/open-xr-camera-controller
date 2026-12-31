@@ -312,8 +312,10 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   older one in System32). pyke's prebuilt ort for MSVC links statically but needs `DirectML.dll` (18 MB, no
   license file in the download) and the MSVC C++ runtime (checked 2026-12-31 with dumpbin), so it was not
   used; it has none for windows-gnu.
-- Platform code: gamepad = `gamepad/uinput.rs` (Linux) or `gamepad/unsupported.rs` (Windows, until
-  ViGEm: "not supported on this system yet"); `pad_monitor` prints a note off Linux; settings in
+- Platform code: gamepad = `gamepad/uinput.rs` (Linux), `gamepad/vigem.rs` (Windows: Xbox 360 via ViGEmBus,
+  crate `vigem-client` 0.1.4, pure Rust; needs the ViGEmBus driver installed once by the user, else the status bar
+  says "ViGEmBus driver not installed"; `GamepadState` is converted per report: Y negated for XInput, hat → D-pad
+  flags; status shows "XInput player N") or `gamepad/unsupported.rs` (other systems); `pad_monitor` prints a note off Linux; settings in
   `%APPDATA%\open-xr-camera-controller\` (unless `XDG_CONFIG_HOME` is set); models found in the working folder, else next to the exe or up to 3 folders
   above it (`pose::find_file`: a double-clicked `target\release\…exe` runs in `target\release`); driver sockets via Winsock; voice via System.Speech.
 - No Pillow: convert `OXR_SCREENSHOT_DIR` PPMs with a small pure-Python PNG writer (zlib + struct).
@@ -540,6 +542,8 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 
 ## Decision log
 
+- 2026-12-31: v0.26.0 (`feature/vigem-gamepad`): Windows gamepad through ViGEmBus (`vigem-client`), same
+  `GamepadState` as uinput. ViGEmBus is retired upstream but still the standard virtual-pad driver.
 - 2026-12-31: Testing moves to Windows (user). v0.24.0 (`feature/windows-build`, PR #26) made it compile with
   the gamepad stubbed, unaware of the unmerged `feature/windows` from 2026-12-30 (unsigned). User chose to rebase
   all of `feature/windows` onto main (re-signed): driver DLL (MSVC), release workflow + packages; ORT kept

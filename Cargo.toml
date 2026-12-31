@@ -23,6 +23,8 @@ serde_json = "1.0.157"
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-rustls", "api-31"] }
 
 [target.'cfg(windows)'.dependencies]
+# The virtual gamepad on Windows: Xbox 360 controller via the ViGEmBus driver.
+vigem-client = "0.1.4"
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
 
 # Optimize dependencies even in debug builds: MJPEG decoding (and later the
