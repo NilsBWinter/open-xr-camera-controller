@@ -314,8 +314,8 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   used; it has none for windows-gnu.
 - Platform code: gamepad = `gamepad/uinput.rs` (Linux) or `gamepad/unsupported.rs` (Windows, until
   ViGEm: "not supported on this system yet"); `pad_monitor` prints a note off Linux; settings in
-  `%APPDATA%\open-xr-camera-controller\` (unless `XDG_CONFIG_HOME` is set); models also found next to the exe
-  (`pose::find_file`); driver sockets via Winsock; voice via System.Speech.
+  `%APPDATA%\open-xr-camera-controller\` (unless `XDG_CONFIG_HOME` is set); models found in the working folder, else next to the exe or up to 3 folders
+  above it (`pose::find_file`: a double-clicked `target\release\…exe` runs in `target\release`); driver sockets via Winsock; voice via System.Speech.
 - No Pillow: convert `OXR_SCREENSHOT_DIR` PPMs with a small pure-Python PNG writer (zlib + struct).
 
 ## Environment facts (developer machine, Linux)
