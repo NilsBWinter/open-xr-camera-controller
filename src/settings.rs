@@ -16,10 +16,14 @@ const VR_SMOOTHING_FILE: &str = "vr-smoothing";
 const VR_ARMS_FILE: &str = "vr-arms";
 const VR_VOICE_FILE: &str = "vr-voice";
 
+/// `$XDG_CONFIG_HOME/<app>` (default `~/.config/<app>`); on Windows
+/// `%APPDATA%\<app>`, unless `XDG_CONFIG_HOME` is set (tests, scratch runs).
 pub fn config_dir() -> Option<PathBuf> {
-    let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    let base = match var("XDG_CONFIG_HOME") {
         Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(std::env::var_os("HOME")?).join(".config"),
+        None if cfg!(windows) => PathBuf::from(var("APPDATA")?),
+        None => PathBuf::from(var("HOME")?).join(".config"),
     };
     Some(base.join(APP_DIR))
 }

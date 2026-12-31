@@ -1,11 +1,19 @@
 //! Shows what a game sees from the virtual gamepad: waits for the device,
 //! then prints every button and axis change.
 //! `cargo run --release --example pad_monitor` (start the app and enable
-//! "Gamepad output" before or after; Ctrl+C to quit).
+//! "Gamepad output" before or after; Ctrl+C to quit). Linux only (evdev).
+#[cfg(target_os = "linux")]
 use std::{thread::sleep, time::Duration};
 
+#[cfg(target_os = "linux")]
 const NAME: &str = "Open XR Camera Controller";
 
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("pad_monitor reads evdev devices and only works on Linux.");
+}
+
+#[cfg(target_os = "linux")]
 fn main() {
     // Runs until killed; the device comes and goes with the "Gamepad output" toggle.
     loop {
