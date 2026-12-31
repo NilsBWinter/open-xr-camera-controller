@@ -44,9 +44,10 @@ Open XR Camera Controller (Windows x64)
    register-vr-driver.ps1 > "Run with PowerShell", or in PowerShell:
      powershell -ExecutionPolicy Bypass -File register-vr-driver.ps1
    (add -Remove to undo).
-2. Start Open-XR-Camera-Controller.exe from this folder.
-   The virtual gamepad is not available on Windows yet; the VR controllers are.
-3. Voice hints use the Windows speech voice on the default audio output.
+2. For the virtual gamepad (Xbox 360 controller): install the ViGEmBus
+   driver once from https://github.com/nefarius/ViGEmBus/releases
+3. Start Open-XR-Camera-Controller.exe from this folder.
+4. Voice hints use the Windows speech voice on the default audio output.
 
 Models: MoveNet Lightning and MediaPipe hand landmarks (Google, Apache-2.0),
 ONNX conversions by Xenova and OpenCV Zoo. ONNX Runtime: Microsoft, MIT.

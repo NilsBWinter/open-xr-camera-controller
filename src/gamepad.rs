@@ -5,7 +5,9 @@
 //!
 //! - Linux: a uinput device ([`uinput`]); needs write access to
 //!   `/dev/uinput` (a udev rule, or the `uaccess` rule that Steam installs).
-//! - Other systems: not supported yet (Windows: ViGEm is planned).
+//! - Windows: an Xbox 360 controller through the ViGEmBus driver ([`vigem`]),
+//!   which has to be installed once.
+//! - Other systems: not supported.
 
 use crate::mapping::{Binding, ControlState, Target};
 
@@ -13,9 +15,13 @@ use crate::mapping::{Binding, ControlState, Target};
 mod uinput;
 #[cfg(target_os = "linux")]
 pub use uinput::VirtualGamepad;
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+mod vigem;
+#[cfg(windows)]
+pub use vigem::VirtualGamepad;
+#[cfg(not(any(target_os = "linux", windows)))]
 mod unsupported;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub use unsupported::VirtualGamepad;
 
 /// The buttons, in [`GamepadState::buttons`] order.
