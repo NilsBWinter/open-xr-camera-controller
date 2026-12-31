@@ -120,7 +120,7 @@ impl PoseEstimator {
             "pose model not found at {} (run scripts/download-models.sh)",
             path.display()
         );
-        let env = ort::init().with_name("open-xr-camera-controller").build()?;
+        let env = ort_init()?.with_name("open-xr-camera-controller").build()?;
         // Builder errors carry the (non-Send) builder; keep just the message.
         let opt = |e: ort::Error<_>| anyhow::anyhow!("{e}");
         let session = Session::builder(&env)?
@@ -231,9 +231,67 @@ impl Letterbox {
     }
 }
 
+/// A file of the app (`models/…`): in the working folder, else next to the
+/// program or up to three folders above it. The program may be started from
+/// elsewhere: a release package keeps `models/` next to the exe, a build in
+/// the repository has it in the repository root above `target/<profile>/`.
+pub fn find_file(relative: &str) -> std::path::PathBuf {
+    let here = std::path::PathBuf::from(relative);
+    if here.exists() {
+        return here;
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| find_near(&exe, relative))
+        .unwrap_or(here)
+}
+
+/// `relative` in the folder of `exe` or up to three folders above it.
+fn find_near(exe: &std::path::Path, relative: &str) -> Option<std::path::PathBuf> {
+    exe.ancestors()
+        .skip(1) // the exe itself
+        .take(4)
+        .map(|dir| dir.join(relative))
+        .find(|p| p.exists())
+}
+
+/// Starts ONNX Runtime. On Windows it is loaded from `onnxruntime.dll`
+/// next to the program: Windows 11 has an older one in System32.
+#[cfg(windows)]
+fn ort_init() -> Result<ort::environment::EnvironmentBuilder> {
+    let dll = std::env::current_exe()?.with_file_name("onnxruntime.dll");
+    ensure!(
+        dll.exists(),
+        "{} not found: put onnxruntime.dll (ONNX Runtime 1.31, Windows x64) next to the program",
+        dll.display()
+    );
+    ort::init_from(&dll).with_context(|| format!("loading {}", dll.display()))
+}
+
+#[cfg(not(windows))]
+fn ort_init() -> Result<ort::environment::EnvironmentBuilder> {
+    Ok(ort::init())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_models_above_a_build_folder() {
+        let root = std::env::temp_dir().join(format!("oxr-find-{}", std::process::id()));
+        let release = root.join("target").join("release");
+        std::fs::create_dir_all(&release).unwrap();
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        std::fs::write(root.join("models").join("m.onnx"), b"").unwrap();
+        let exe = release.join("app.exe");
+        // Repository build: target/release/app.exe, models/ two folders up.
+        assert_eq!(find_near(&exe, "models/m.onnx"), Some(root.join("models/m.onnx")));
+        // Not found further up than three folders.
+        let deep = release.join("a").join("b").join("c").join("app.exe");
+        assert_eq!(find_near(&deep, "models/m.onnx"), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn letterbox_round_trips_frame_corners() {

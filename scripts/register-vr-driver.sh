@@ -1,15 +1,23 @@
 #!/usr/bin/env bash
 # Builds the SteamVR driver and registers its folder with SteamVR, so SteamVR
-# loads it next time it starts. `--remove` unregisters it again.
+# loads it next time it starts. `--remove` unregisters it again. Works in the
+# repository (builds the driver first) and in an unpacked release, where the
+# driver folder oxr_camera/ sits next to this script.
 #
 # SteamVR keeps its driver list in openvrpaths.vrpath ("external_drivers").
 # The native Steam package keeps it in ~/.config/openvr, the Steam snap in its
 # own home; both are updated, with a backup next to each before every
 # change. Close SteamVR first: it may rewrite the file while running.
 set -euo pipefail
-cd "$(dirname "$0")/.."
-
-DRIVER_DIR="$(pwd)/vr-driver/oxr_camera"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+if [ -d "$HERE/oxr_camera" ]; then
+  DRIVER_DIR="$HERE/oxr_camera" # unpacked release
+  BUILD=
+else
+  cd "$HERE/.."
+  DRIVER_DIR="$(pwd)/vr-driver/oxr_camera"
+  BUILD=1
+fi
 
 # Every SteamVR registry found: the native Steam package and the Steam snap
 # (the snap can't drive the headset display, see the project skill).
@@ -34,7 +42,7 @@ fi
 ACTION=add
 if [ "${1:-}" = "--remove" ]; then
   ACTION=remove
-else
+elif [ -n "$BUILD" ]; then
   make -C vr-driver
 fi
 

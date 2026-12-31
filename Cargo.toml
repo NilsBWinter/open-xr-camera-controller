@@ -1,19 +1,29 @@
 [package]
 name = "Open-XR-Camera-Controller"
-version = "0.24.0"
+version = "0.25.0"
 edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
 eframe = "0.38.1"
 nokhwa = { version = "0.10.11", features = ["input-native"] }
-ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-rustls", "api-31"] }
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
 toml = "1.2.3"
 
+# The virtual gamepad (uinput) exists on Linux only.
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev = "0.13.2"
+
+[target.'cfg(not(windows))'.dependencies]
+# Reads `pw-dump` to find the headset's speakers for the voice hints.
+serde_json = "1.0.157"
+# ONNX Runtime 1.31 (api-31): bundled on Linux. There are no prebuilt
+# binaries for the MinGW Windows target, so on Windows the app loads
+# Microsoft's onnxruntime.dll (1.31.x, x64) from its own folder.
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-rustls", "api-31"] }
+
+[target.'cfg(windows)'.dependencies]
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
 
 # Optimize dependencies even in debug builds: MJPEG decoding (and later the
 # pose model) is far too slow unoptimized, while our own code stays fast to compile.

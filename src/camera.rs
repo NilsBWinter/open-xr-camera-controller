@@ -241,15 +241,20 @@ fn capture_loop(
     let format = RequestedFormat::new::<RgbFormat>(RequestedFormatType::Closest(wanted));
     let mut camera = Camera::new(index, format)?;
 
-    let mut estimator = match PoseEstimator::load(MODEL_PATH, PoseConfig::default()) {
-        Ok(e) => Some(e),
-        Err(e) => {
-            shared.lock().unwrap().pose_error = Some(format!("Pose model: {e:#}"));
-            None
-        }
-    };
+    let mut estimator =
+        match PoseEstimator::load(crate::pose::find_file(MODEL_PATH), PoseConfig::default()) {
+            Ok(e) => Some(e),
+            Err(e) => {
+                shared.lock().unwrap().pose_error = Some(format!("Pose model: {e:#}"));
+                None
+            }
+        };
     let mut hand_tracker = match &estimator {
-        Some(e) => match HandEstimator::load(e.env(), HAND_MODEL_PATH, PoseConfig::default()) {
+        Some(e) => match HandEstimator::load(
+            e.env(),
+            crate::pose::find_file(HAND_MODEL_PATH),
+            PoseConfig::default(),
+        ) {
             Ok(h) => Some(HandTracker::new(h)),
             Err(e) => {
                 shared.lock().unwrap().pose_error = Some(format!("Hand model: {e:#}"));
