@@ -34,5 +34,5 @@ rustc-ice-*.txt
 # Built SteamVR driver (make -C vr-driver)
 /vr-driver/oxr_camera/bin/
 
-# Packaged builds (scripts/package-windows.sh)
+# Packaged builds (scripts/package-linux.sh, scripts/package-windows.ps1)
 /dist/

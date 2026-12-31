@@ -288,21 +288,35 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   decoding, later the model runtime) is unusably slow unoptimized; our own crate stays a fast debug build.
 - Rust edition 2024 (let-chains are available).
 
-## Windows (port started 2026-12-30, branch `feature/windows`)
+## Windows (port started 2026-12-30)
 
-- The user tests on the same PC via dual boot; Windows builds come from the release workflow
-  (download on Windows). Local: `cargo check --target x86_64-pc-windows-gnu` (MinGW + nasm installed).
+- Same PC as the Linux setup, dual boot (Windows 11). Since 2026-12-31 the user also develops and tests
+  directly on Windows: Rust 1.101 (MSVC target), Visual Studio 2026 Community with C++ tools, Git Bash +
+  PowerShell 5.1 (messages in German), `gh` at `C:\Program Files\GitHub CLI\gh.exe`, commits signed with
+  `~/.ssh/id_ed25519` (repo-local config, `.git/allowed_signers`). Webcam PC-LM1E = nokhwa index 1 here (MSMF;
+  status bar shows "@ 1 fps" as the format rate, actual ~30 fps); debug build pose ≈ 11 ms.
+- **Local setup after a clone or `cargo clean`:** `bash scripts/download-models.sh` (Git Bash),
+  `powershell -ExecutionPolicy Bypass -File scripts\download-onnxruntime.ps1` (puts the ORT DLLs into
+  `target\debug` and `target\release`, otherwise the pose model fails to load), driver:
+  `scripts\build-vr-driver.ps1` → `vr-driver\oxr_camera\bin\win64\driver_oxr_camera.dll`, then
+  `scripts\register-vr-driver.ps1` (SteamVR's `vrpathreg.exe adddriver`; SteamVR's registry is
+  `%LOCALAPPDATA%\openvr\openvrpaths.vrpath`). Package: `scripts\package-windows.ps1` (calls both scripts) →
+  `dist\…-windows-x64.zip`. In PowerShell a plain `bash` is WSL's launcher (no distro installed): the package
+  script uses Git's `bin\bash.exe`.
 - **The SteamVR driver must be built with MSVC, never MinGW:** GCC passes a returned struct's hidden
   pointer in RCX and `this` in RDX, MSVC the other way round, so `DriverPose_t GetPose()` called by
   SteamVR would write over the driver's object (checked in GCC 13's assembly). The app `.exe` is fine
-  with either (it talks to the driver over UDP only).
+  with either (it talks to the driver over UDP only). `/MT`: the DLL needs only WS2_32 + KERNEL32.
 - ONNX Runtime on Windows: `ort` feature `load-dynamic`, Microsoft's `onnxruntime.dll` 1.31.0 (CPU,
-  pinned SHA-256 in `package-windows.ps1`) loaded explicitly from the exe's folder (Windows 11 has an
-  older one in System32). pyke's prebuilt ort has no plain CPU build for MSVC (only DirectML etc.) and
-  none for windows-gnu.
+  pinned SHA-256 in `download-onnxruntime.ps1`) loaded explicitly from the exe's folder (Windows 11 has an
+  older one in System32). pyke's prebuilt ort for MSVC links statically but needs `DirectML.dll` (18 MB, no
+  license file in the download) and the MSVC C++ runtime (checked 2026-12-31 with dumpbin), so it was not
+  used; it has none for windows-gnu.
 - Platform code: gamepad = `gamepad/uinput.rs` (Linux) or `gamepad/unsupported.rs` (Windows, until
-  ViGEm); settings in `%APPDATA%`; models also found next to the exe (`pose::find_file`); driver
-  sockets via Winsock; `scripts/register-vr-driver.ps1` uses SteamVR's `vrpathreg.exe adddriver`.
+  ViGEm: "not supported on this system yet"); `pad_monitor` prints a note off Linux; settings in
+  `%APPDATA%\open-xr-camera-controller\` (unless `XDG_CONFIG_HOME` is set); models also found next to the exe
+  (`pose::find_file`); driver sockets via Winsock; voice via System.Speech.
+- No Pillow: convert `OXR_SCREENSHOT_DIR` PPMs with a small pure-Python PNG writer (zlib + struct).
 
 ## Environment facts (developer machine, Linux)
 
@@ -423,19 +437,6 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
   `export PATH="$HOME/.cargo/bin:$PATH";`.
 - `v4l2-ctl` is not installed; probe formats with nokhwa's `compatible_camera_formats()` instead.
 
-## Environment facts (Windows test machine, 2026-12-31)
-
-- Windows 11, Rust 1.101, Git Bash + PowerShell (PowerShell messages are German). Same PC-LM1E webcam (nokhwa
-  index 1 here, MSMF backend; status bar shows "@ 1 fps" as the format rate, actual ~30 fps). Debug build: pose ≈ 11 ms.
-- **Builds since `feature/windows-build`:** `evdev` is a Linux-only dependency; `gamepad.rs` keeps `GamepadState`
-  shared (buttons by `Target`, `AXIS_COUNT`), the uinput device + evdev codes are `cfg(target_os = "linux")`, other
-  systems get a stub `VirtualGamepad::create()` → "not supported on this system yet" (ViGEm planned).
-  `pad_monitor` prints a note off Linux. Settings/presets: `%APPDATA%\open-xr-camera-controller\` (unless
-  `XDG_CONFIG_HOME` is set). Models: `bash scripts/download-models.sh` works in Git Bash.
-- No Pillow: convert `OXR_SCREENSHOT_DIR` PPMs with a small pure-Python PNG writer (zlib + struct).
-- Not set up yet on this machine: `gh` CLI, commit signing (only `~/.ssh/id_ed25519` exists; must be a GitHub
-  signing key before pushing).
-
 ## Gotchas
 
 - An early test capturing the 3D camera at 1920x960@54 MJPEG in a debug build exited with
@@ -539,9 +540,10 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 
 ## Decision log
 
-- 2026-12-31: Testing moves to a Windows machine (user). First step `feature/windows-build`: compile and run on
-  Windows with the gamepad stubbed; tracking, UI, VR UDP output and voice need no changes. Next candidates: ViGEm
-  gamepad, Windows build of the SteamVR driver (.dll).
+- 2026-12-31: Testing moves to Windows (user). v0.24.0 (`feature/windows-build`, PR #26) made it compile with
+  the gamepad stubbed, unaware of the unmerged `feature/windows` from 2026-12-30 (unsigned). User chose to rebase
+  all of `feature/windows` onto main (re-signed): driver DLL (MSVC), release workflow + packages; ORT kept
+  `load-dynamic`, new `download-onnxruntime.ps1` + `build-vr-driver.ps1` for local Windows builds. Next: ViGEm gamepad.
 - 2026-12-20: Work in small, user-guided steps; first deliverable is a webcam viewer UI.
 - 2026-12-20: Chose egui/eframe for UI, nokhwa for capture, background capture thread
   keeping only the newest frame, ~640x480 target resolution.

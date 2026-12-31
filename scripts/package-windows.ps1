@@ -3,8 +3,7 @@
 # SteamVR driver DLL, ONNX Runtime, the models and the driver registration
 # script. Run by .github/workflows/release.yml.
 #
-# The driver must be built with MSVC: SteamVR is, and MinGW's GCC passes a
-# returned struct (DriverPose_t GetPose()) in other registers.
+# The driver is built with MSVC (scripts/build-vr-driver.ps1).
 # Needs: Rust (x86_64-pc-windows-msvc), Visual Studio Build Tools (C++), bash
 # + curl for the model download (Git for Windows).
 $ErrorActionPreference = 'Stop'
@@ -14,38 +13,17 @@ $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select
 $name = "Open-XR-Camera-Controller-$version-windows-x64"
 $out = "dist\$name"
 
-# ONNX Runtime for Windows (Microsoft's release; the app loads its DLL at
-# start). Must match the API version of the `ort` crate (api-31 -> 1.31).
-$ortVersion = '1.31.0'
-$ortZip = "onnxruntime-win-x64-$ortVersion.zip"
-$ortSha256 = '3958d8a44984160692c1b4ffd0de3cb48f8c39f9d34bb31e433db06e30b82195'
-
 function Check($what) { if ($LASTEXITCODE -ne 0) { throw "$what failed ($LASTEXITCODE)" } }
 
 cargo build --release; Check 'cargo build'
-bash scripts/download-models.sh; Check 'model download'
+# Git for Windows' bash: a plain `bash` may be WSL's launcher in System32.
+$gitBash = Join-Path (Split-Path (Split-Path (Get-Command git).Source)) 'bin\bash.exe'
+if (-not (Test-Path $gitBash)) { $gitBash = 'bash' }
+& $gitBash scripts/download-models.sh; Check 'model download'
 
-# The driver DLL, built with MSVC (static runtime: no redistributable needed).
-$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-$vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
-Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
-$build = 'target\driver-msvc'
-New-Item -ItemType Directory -Force $build | Out-Null
-cl /nologo /std:c++17 /O2 /EHsc /MT /LD /W3 `
-    /external:W0 /external:I vr-driver\third_party\openvr /external:I vr-driver\third_party\openvr_samples `
-    vr-driver\src\driver.cpp vr-driver\third_party\openvr_samples\hand_simulation.cpp `
-    /Fo"$build\\" /Fe"$build\driver_oxr_camera.dll" /link ws2_32.lib
-Check 'driver build'
-
-$ortCache = "target\download\$ortZip"
-if (-not (Test-Path $ortCache)) {
-    New-Item -ItemType Directory -Force (Split-Path $ortCache) | Out-Null
-    Invoke-WebRequest "https://github.com/microsoft/onnxruntime/releases/download/v$ortVersion/$ortZip" -OutFile $ortCache
-}
-if ((Get-FileHash $ortCache -Algorithm SHA256).Hash -ne $ortSha256) { throw "${ortZip}: wrong checksum" }
-$ortDir = "target\download\onnxruntime-win-x64-$ortVersion"
-if (-not (Test-Path $ortDir)) { Expand-Archive $ortCache -DestinationPath 'target\download' }
+# The driver DLL (MSVC) and ONNX Runtime, as for local builds.
+& scripts\build-vr-driver.ps1
+$ortDir = & scripts\download-onnxruntime.ps1
 
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory -Force "$out\models", "$out\oxr_camera\bin\win64", "$out\licenses\onnxruntime" | Out-Null
@@ -54,7 +32,7 @@ Copy-Item "$ortDir\lib\onnxruntime.dll", "$ortDir\lib\onnxruntime_providers_shar
 Copy-Item "$ortDir\LICENSE", "$ortDir\ThirdPartyNotices.txt" "$out\licenses\onnxruntime"
 Copy-Item models\*.onnx "$out\models"
 Copy-Item vr-driver\oxr_camera\driver.vrdrivermanifest "$out\oxr_camera"
-Copy-Item "$build\driver_oxr_camera.dll" "$out\oxr_camera\bin\win64"
+Copy-Item vr-driver\oxr_camera\bin\win64\driver_oxr_camera.dll "$out\oxr_camera\bin\win64"
 Copy-Item scripts\register-vr-driver.ps1 $out
 Copy-Item LICENSE "$out\licenses\LICENSE"
 Copy-Item vr-driver\third_party\openvr\LICENSE "$out\licenses\openvr-LICENSE"

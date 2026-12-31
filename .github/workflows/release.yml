@@ -6,7 +6,6 @@ name: Release builds
 on:
   push:
     tags: ['v*']
-    branches: ['feature/windows'] # TEMPORARY while developing; remove before the PR
   pull_request:
     branches: [main]
   workflow_dispatch:
