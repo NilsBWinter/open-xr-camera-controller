@@ -58,6 +58,8 @@ fn report(s: &GamepadState) -> XGamepad {
     }
 }
 
+const ERROR_ACCESS_DENIED: u32 = 5;
+
 fn to_io(e: Error) -> io::Error {
     match e {
         Error::BusNotFound => io::Error::new(
@@ -105,8 +107,19 @@ impl VirtualGamepad {
     }
 
     fn send(&mut self, next: GamepadState) -> io::Result<()> {
-        self.pad.update(&report(&next)).map_err(to_io)?;
-        self.state = next;
+        match self.pad.update(&report(&next)) {
+            Ok(()) => self.state = next,
+            // The controller is gone (the official ViGEmClient treats only
+            // this as an error).
+            Err(e @ (Error::WinError(ERROR_ACCESS_DENIED) | Error::NotPluggedIn)) => {
+                return Err(to_io(e));
+            }
+            // Other failures are ignored, as by ViGEmClient: e.g. 259
+            // (ERROR_NO_MORE_ITEMS) while no program reads the controller
+            // yet. The report counts as not sent, so the next call repeats
+            // it and a game that starts reading later gets the current state.
+            Err(_) => {}
+        }
         Ok(())
     }
 }

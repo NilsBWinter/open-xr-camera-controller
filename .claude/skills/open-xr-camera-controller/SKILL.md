@@ -315,7 +315,9 @@ A Rust desktop app: **webcam → body pose estimation → gesture detection → 
 - Platform code: gamepad = `gamepad/uinput.rs` (Linux), `gamepad/vigem.rs` (Windows: Xbox 360 via ViGEmBus,
   crate `vigem-client` 0.1.4, pure Rust; needs the ViGEmBus driver installed once by the user, else the status bar
   says "ViGEmBus driver not installed"; `GamepadState` is converted per report: Y negated for XInput, hat → D-pad
-  flags; status shows "XInput player N") or `gamepad/unsupported.rs` (other systems); `pad_monitor` prints a note off Linux; settings in
+  flags; status shows "XInput player N"; **a report sent while no program reads the pad fails with win error 259**
+  (ERROR_NO_MORE_ITEMS): ignored like the official ViGEmClient does (only ACCESS_DENIED = pad gone is fatal) and
+  repeated next frame; user-tested in `joy.cpl` 2026-12-31) or `gamepad/unsupported.rs` (other systems); `pad_monitor` prints a note off Linux; settings in
   `%APPDATA%\open-xr-camera-controller\` (unless `XDG_CONFIG_HOME` is set); models found in the working folder, else next to the exe or up to 3 folders
   above it (`pose::find_file`: a double-clicked `target\release\…exe` runs in `target\release`); driver sockets via Winsock; voice via System.Speech.
 - No Pillow: convert `OXR_SCREENSHOT_DIR` PPMs with a small pure-Python PNG writer (zlib + struct).
